@@ -2,6 +2,7 @@ export * as Npm from "./npm"
 
 import path from "path"
 import npa from "npm-package-arg"
+import type Arborist from "@npmcli/arborist"
 import { Effect, Schema, Context, Layer, Option, FileSystem } from "effect"
 import { NodeFileSystem } from "@effect/platform-node"
 import { FSUtil } from "./fs-util"
@@ -85,20 +86,24 @@ export const layer = Layer.effect(
         const npmOptions = yield* NpmConfig.load(input.dir)
         const arborist = new Arborist({
           ...npmOptions,
+          // reify awaits the audit report before returning, and a cold-cache audit can block the main thread
+          audit: false,
           path: input.dir,
           binLinks: true,
           progress: false,
           savePrefix: "",
           ignoreScripts: true,
         })
+        // @types/npmcli__arborist predates the audit option
+        const reifyOptions: Arborist.ReifyOptions & { audit: false } = {
+          ...npmOptions,
+          audit: false,
+          add,
+          save: true,
+          saveType: "prod",
+        }
         return yield* Effect.tryPromise({
-          try: () =>
-            arborist.reify({
-              ...npmOptions,
-              add,
-              save: true,
-              saveType: "prod",
-            }),
+          try: () => arborist.reify(reifyOptions),
           catch: (cause) =>
             new InstallFailedError({
               cause,

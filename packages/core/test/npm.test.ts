@@ -1,11 +1,13 @@
 import fs from "fs/promises"
 import path from "path"
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import { NodeFileSystem } from "@effect/platform-node"
+import Arborist from "@npmcli/arborist"
 import { Effect, Layer, Option } from "effect"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Global } from "@opencode-ai/core/global"
 import { Npm } from "@opencode-ai/core/npm"
+import { NpmConfig } from "@opencode-ai/core/npm-config"
 import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import { tmpdir } from "./fixture/tmpdir"
 
@@ -27,6 +29,8 @@ const npmLayer = (cache: string) =>
     Layer.provide(Global.layerWith({ cache, state: path.join(cache, "state") })),
     Layer.provide(NodeFileSystem.layer),
   )
+
+const auditOf = (options: object | undefined) => (options && "audit" in options ? options.audit : undefined)
 
 describe("Npm.sanitize", () => {
   test("keeps normal scoped package specs unchanged", () => {
@@ -87,5 +91,31 @@ describe("Npm.install", () => {
 
     await expect(fs.stat(path.join(tmp.path, "node_modules", "prod-pkg"))).resolves.toBeDefined()
     await expect(fs.stat(path.join(tmp.path, "node_modules", "dev-pkg"))).rejects.toThrow()
+  })
+
+  test("disables the npm audit passed to Arborist even when .npmrc enables it", async () => {
+    await using tmp = await tmpdir()
+    await writePackage(tmp.path, { name: "fixture" })
+    await Bun.write(path.join(tmp.path, ".npmrc"), "audit=true\n")
+
+    const auditFlags: { ctor: unknown; reify: unknown }[] = []
+    // oxlint-disable-next-line typescript-eslint/unbound-method -- always called with the real instance as `this`
+    const reify = Arborist.prototype.reify
+    const spy = spyOn(Arborist.prototype, "reify").mockImplementation(function (this: Arborist, options) {
+      auditFlags.push({ ctor: auditOf(this.options), reify: auditOf(options) })
+      return reify.call(this, options)
+    })
+    try {
+      await Effect.gen(function* () {
+        const npm = yield* Npm.Service
+        yield* npm.install(tmp.path)
+      }).pipe(Effect.scoped, Effect.provide(npmLayer(path.join(tmp.path, "cache"))), Effect.runPromise)
+    } finally {
+      spy.mockRestore()
+    }
+
+    const npmOptions = await Effect.runPromise(NpmConfig.load(tmp.path))
+    expect(npmOptions.audit).toBe(true)
+    expect(auditFlags).toEqual([{ ctor: false, reify: false }])
   })
 })
