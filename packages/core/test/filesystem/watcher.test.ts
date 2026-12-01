@@ -1,9 +1,10 @@
 import { $ } from "bun"
-import { describe, expect } from "bun:test"
+import { describe, expect, test } from "bun:test"
 import type ParcelWatcher from "@parcel/watcher"
+import { readdirSync, readlinkSync } from "fs"
 import fs from "fs/promises"
 import path from "path"
-import { ConfigProvider, Deferred, Duration, Effect, Fiber, Layer, Logger, Option, Stream } from "effect"
+import { Cause, ConfigProvider, Deferred, Duration, Effect, Fiber, Layer, Logger, Option, Stream } from "effect"
 import { Config } from "@opencode-ai/core/config"
 import { EventV2 } from "@opencode-ai/core/event"
 import { FSUtil } from "@opencode-ai/core/fs-util"
@@ -16,10 +17,22 @@ import { tmpdir } from "../fixture/tmpdir"
 import { testEffect } from "../lib/effect"
 
 const describeWatcher = Watcher.hasNativeBinding() && !process.env.CI ? describe : describe.skip
+// These need the binding but no file events, so they also run on CI
+const describeBinding = Watcher.hasNativeBinding() ? describe : describe.skip
+const describeLinux = process.platform === "linux" ? describe : describe.skip
 
 type WatcherEvent = { file: string; event: "add" | "change" | "unlink" }
 
 const it = testEffect(Layer.mergeAll(FSUtil.defaultLayer, EventV2.defaultLayer))
+
+const inotifyInstances = () =>
+  readdirSync("/proc/self/fd").filter((fd) => {
+    try {
+      return readlinkSync(`/proc/self/fd/${fd}`).includes("anon_inode:inotify")
+    } catch {
+      return false
+    }
+  }).length
 
 const configLayer = Layer.succeed(
   Config.Service,
@@ -74,6 +87,13 @@ function withTmp<A, E, R>(
     ({ tmp }) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
   ).pipe(Effect.flatMap(({ tmp, vcs }) => f(tmp.path, vcs).pipe(provide(tmp.path, vcs, options))))
 }
+
+// A temporary directory that lives as long as the effect's scope
+const scopedTmp = () =>
+  Effect.acquireRelease(
+    Effect.promise(() => tmpdir()),
+    (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
+  )
 
 function wait(check: (event: WatcherEvent) => boolean) {
   return Effect.gen(function* () {
@@ -149,31 +169,31 @@ function ready(directory: string) {
   })
 }
 
-// Replaces the platform watcher so these cases run without a native binding.
-function fakeNative(check: Watcher.NativeInterface["check"], rejection?: Error) {
-  const checked: string[] = []
+// Replaces the platform watcher so these cases make no real subscription.
+function fakeNative(rejection?: Error) {
   const subscriptions: { directory: string; ignore: string[] }[] = []
-  const native = Layer.succeed(
-    Watcher.Native,
-    Watcher.Native.of({
-      check: (directory) => {
-        checked.push(directory)
-        return check(directory)
-      },
-      subscribe: (directory, _callback, ignore) => {
-        subscriptions.push({ directory, ignore })
-        // Rejects on a later tick, like a real native subscribe does
-        return rejection
-          ? new Promise<ParcelWatcher.AsyncSubscription>((_resolve, reject) => setTimeout(() => reject(rejection), 0))
-          : Promise.resolve({ unsubscribe: () => Promise.resolve() })
-      },
-    }),
-  )
-  return { native, checked, subscriptions }
+  const native = Layer.mock(Watcher.Native, {
+    subscribe: (directory, _callback, ignore) => {
+      subscriptions.push({ directory, ignore })
+      // Rejects without yielding first: the probe knows synchronously when inotify is unavailable
+      return rejection
+        ? Promise.reject<ParcelWatcher.AsyncSubscription>(rejection)
+        : Promise.resolve({ unsubscribe: () => Promise.resolve() })
+    },
+  })
+  return { native, subscriptions }
 }
 
-type LogEntry = { level: string; text: string; attributes: Record<string, unknown> }
+// Polls instead of sleeping for a fixed time, so a slow machine cannot fail the test
+function eventually(condition: () => boolean) {
+  return Effect.gen(function* () {
+    while (!condition()) yield* Effect.sleep("5 millis")
+  }).pipe(Effect.timeout("2 seconds"))
+}
 
+type LogEntry = ReturnType<typeof Logger.formatStructured.log>
+
+// Attributes passed as the second argument of a log call end up next to the text inside `message`
 function isLogMessage(value: unknown): value is [string, Record<string, unknown>] {
   return Array.isArray(value) && typeof value[0] === "string" && typeof value[1] === "object" && value[1] !== null
 }
@@ -181,126 +201,155 @@ function isLogMessage(value: unknown): value is [string, Record<string, unknown>
 function captureLogs() {
   const entries: LogEntry[] = []
   const layer = Logger.layer([
-    Logger.make((options) => {
-      if (isLogMessage(options.message)) {
-        entries.push({ level: options.logLevel, text: options.message[0], attributes: options.message[1] })
-      }
-    }),
+    Logger.formatStructured.pipe(
+      Logger.map((entry): void => {
+        entries.push(entry)
+      }),
+    ),
   ])
-  const errors = () => entries.filter((entry) => entry.level === "Error")
+  const errors = () =>
+    entries.flatMap((entry) => {
+      if (entry.level !== "ERROR" || !isLogMessage(entry.message)) return []
+      return [{ text: entry.message[0], attributes: entry.message[1] }]
+    })
   return { layer, errors }
 }
 
-describe("Watcher availability", () => {
-  it.live("disables file watching instead of subscribing when the native watcher is unusable", () => {
-    const fake = fakeNative(() =>
-      Effect.succeed(new Error("inotify limit fs.inotify.max_user_instances reached on this host")),
+// What the watcher layer does when the subscription of a git repository's .git directory is rejected
+function failedGitSubscription(options: ProvideOptions = {}) {
+  const logs = captureLogs()
+  return withTmp(
+    (directory) =>
+      Effect.gen(function* () {
+        yield* Watcher.Service
+        yield* eventually(() => logs.errors().length === 1)
+        const [entry] = logs.errors()
+        expect(entry.text).toBe("failed to subscribe")
+        expect(entry.attributes.directory).toBe(path.join(directory, ".git"))
+        expect(String(entry.attributes.cause)).toContain("inotify_init1 failed with EMFILE")
+      }),
+    { git: true, flags: { OPENCODE_EXPERIMENTAL_FILEWATCHER: "false" }, ...options },
+  ).pipe(Effect.provide(logs.layer))
+}
+
+// Only Linux reports these errno numbers under these names; elsewhere the probe never runs
+describeLinux("Watcher.startFailure", () => {
+  test("names the call, the errno and the usual causes", () => {
+    expect(Watcher.startFailure("inotify_init1", 1).message).toBe(
+      "inotify_init1 failed with EPERM: inotify_init1 is denied by the sandbox policy",
     )
-    const logs = captureLogs()
+    expect(Watcher.startFailure("pipe2", 1).message).toBe(
+      "pipe2 failed with EPERM: pipe2 is denied by the sandbox policy",
+    )
+    expect(Watcher.startFailure("inotify_init1", 12).message).toBe(
+      "inotify_init1 failed with ENOMEM: the kernel is out of memory",
+    )
+    expect(Watcher.startFailure("inotify_init1", 23).message).toBe(
+      "inotify_init1 failed with ENFILE: the system has run out of file descriptors",
+    )
+    expect(Watcher.startFailure("inotify_init1", 24).message).toBe(
+      "inotify_init1 failed with EMFILE: this user's inotify instances or the process' file descriptors are exhausted (see fs.inotify.max_user_instances)",
+    )
+    expect(Watcher.startFailure("pipe2", 24).message).toBe(
+      "pipe2 failed with EMFILE: the process has no file descriptor left",
+    )
+    expect(Watcher.startFailure("inotify_init1", 38).message).toBe(
+      "inotify_init1 failed with ENOSYS: inotify_init1 is not provided by this kernel",
+    )
+  })
+
+  test("stays accurate for an errno it does not know", () => {
+    expect(Watcher.startFailure("pipe2", 9999).message).toMatch(
+      /^pipe2 failed with .+: the watcher cannot start on this host$/,
+    )
+  })
+})
+
+describeBinding("Watcher subscriptions", () => {
+  it.live("subscribes to the .git directory of a git repository through the native watcher", () => {
+    const fake = fakeNative()
     return withTmp(
       (directory) =>
         Effect.gen(function* () {
           yield* Watcher.Service
-          expect(fake.checked).toEqual([directory])
-          expect(fake.subscriptions).toEqual([])
-          const [entry] = logs.errors()
-          expect(entry.text).toBe("watcher backend unavailable, file watching is disabled")
-          expect(entry.attributes).toMatchObject({ directory, platform: process.platform })
-          expect(entry.attributes.error).toMatchObject({
-            message: "inotify limit fs.inotify.max_user_instances reached on this host",
-          })
+          yield* eventually(() => fake.subscriptions.length === 1)
+          const [subscription] = fake.subscriptions
+          expect(subscription.directory).toBe(path.join(directory, ".git"))
+          expect(subscription.ignore).toContain("config")
+          expect(subscription.ignore).not.toContain("HEAD")
         }),
-      { git: true, native: fake.native },
-    ).pipe(Effect.provide(logs.layer))
+      { git: true, flags: { OPENCODE_EXPERIMENTAL_FILEWATCHER: "false" }, native: fake.native },
+    )
   })
 
-  it.live("does not consult the native watcher for a directory with nothing to watch", () => {
-    const fake = fakeNative(() =>
-      Effect.succeed(new Error("inotify limit fs.inotify.max_user_instances reached on this host")),
+  it.live("subscribes to the working directory only under the experimental flag", () => {
+    const fake = fakeNative()
+    return withTmp(
+      (directory) =>
+        Effect.gen(function* () {
+          yield* Watcher.Service
+          yield* eventually(() => fake.subscriptions.length === 1)
+          expect(fake.subscriptions[0].directory).toBe(directory)
+        }),
+      { native: fake.native },
     )
-    const logs = captureLogs()
+  })
+
+  it.live("leaves a plain directory alone when the experimental flag is off", () => {
+    const fake = fakeNative()
     return withTmp(
       (_directory) =>
         Effect.gen(function* () {
           yield* Watcher.Service
-          expect(fake.checked).toEqual([])
+          // Subscriptions are forked, so they reach the native watcher only after this effect yields for a while
+          yield* Effect.sleep("20 millis")
           expect(fake.subscriptions).toEqual([])
-          expect(logs.errors()).toEqual([])
         }),
       { flags: { OPENCODE_EXPERIMENTAL_FILEWATCHER: "false" }, native: fake.native },
-    ).pipe(Effect.provide(logs.layer))
-  })
-
-  it.live("subscribes through the native watcher once it is usable", () => {
-    const fake = fakeNative(() => Effect.succeed(undefined))
-    return withTmp(
-      (directory) =>
-        Effect.gen(function* () {
-          yield* Watcher.Service
-          yield* Effect.sleep("100 millis")
-          const targets = fake.subscriptions.map(
-            (subscription) => path.relative(directory, subscription.directory) || ".",
-          )
-          expect(targets).toEqual([".", ".git"])
-          const ignore = fake.subscriptions[1].ignore
-          expect(ignore).toContain("config")
-          expect(ignore).not.toContain("HEAD")
-        }),
-      { git: true, native: fake.native },
     )
   })
 
-  it.live("keeps running when a native subscription is rejected", () => {
-    const fake = fakeNative(() => Effect.succeed(undefined), new Error("inotify_add_watch on '.git' failed"))
-    const logs = captureLogs()
-    return withTmp(
-      (_directory) =>
-        Effect.gen(function* () {
-          yield* Watcher.Service
-          yield* Effect.sleep("100 millis")
-          const errors = logs.errors()
-          expect(fake.subscriptions.length).toBeGreaterThan(0)
-          expect(errors.map((entry) => entry.text)).toEqual(fake.subscriptions.map(() => "failed to subscribe"))
-          expect(String(errors[0].attributes.cause)).toContain("inotify_add_watch on '.git' failed")
-        }),
-      { git: true, native: fake.native },
-    ).pipe(Effect.provide(logs.layer))
-  })
-
-  it.live("reports nothing for directories that are watchable or missing", () =>
-    Effect.gen(function* () {
-      const tmp = yield* Effect.acquireRelease(
-        Effect.promise(() => tmpdir()),
-        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
-      )
-      const native = yield* Watcher.Native
-      expect(yield* native.check(tmp.path)).toBeUndefined()
-      expect(yield* native.check(path.join(tmp.path, "missing"))).toBeUndefined()
-    }).pipe(Effect.provide(Watcher.nativeLayer)),
+  it.live("logs and keeps running when the native watcher cannot be started", () =>
+    failedGitSubscription({ native: fakeNative(Watcher.startFailure("inotify_init1", 24)).native }),
   )
 })
 
-// Set only in a container where inotify_init fails; see docs/FILEWATCHER-INOTIFY-HANG-2026-12-01.md
-const describeExhausted = process.env.OPENCODE_TEST_INOTIFY_EXHAUSTED ? describe : describe.skip
+describe("Watcher.makeNativeLayer", () => {
+  // The error a subscription ends with; a subscription that succeeds fails the test instead
+  const subscribeFailure = (load: Parameters<typeof Watcher.makeNativeLayer>[0]) =>
+    Effect.gen(function* () {
+      const tmp = yield* scopedTmp()
+      const native = yield* Watcher.Native.pipe(Effect.provide(Watcher.makeNativeLayer(load, "inotify")))
+      return yield* Effect.promise(() => native.subscribe(tmp.path, () => {}, []))
+    }).pipe(Effect.sandbox, Effect.flip, Effect.map(Cause.squash))
+
+  it.live("refuses to subscribe when inotify cannot be initialized", () =>
+    subscribeFailure(() => Promise.resolve(() => Watcher.startFailure("inotify_init1", 1))).pipe(
+      Effect.map((error) =>
+        expect(error).toMatchObject({
+          message: "inotify_init1 failed with EPERM: inotify_init1 is denied by the sandbox policy",
+        }),
+      ),
+    ),
+  )
+
+  it.live("refuses to subscribe when inotify cannot be checked on this host, naming the reason", () =>
+    subscribeFailure(() => Watcher.inotifyProbe(["libc.not-installed.so.9"])).pipe(
+      Effect.map((error) =>
+        expect(error).toMatchObject({
+          message: "inotify cannot be checked on this host, so its watcher is not started",
+          cause: { message: expect.stringContaining("libc.not-installed.so.9") },
+        }),
+      ),
+    ),
+  )
+})
+
+// Set to 1 only in a container where inotify_init1 fails; see docs/FILEWATCHER-INOTIFY-HANG-2026-12-01.md
+const describeExhausted = process.env.OPENCODE_TEST_INOTIFY_EXHAUSTED === "1" ? describe : describe.skip
 
 describeExhausted("Watcher with an exhausted inotify backend", () => {
-  it.live("disables file watching instead of hanging", () => {
-    const logs = captureLogs()
-    return withTmp(
-      (directory) =>
-        Effect.gen(function* () {
-          yield* Watcher.Service
-          yield* Effect.sleep("200 millis")
-          const [entry] = logs.errors()
-          expect(entry.text).toBe("watcher backend unavailable, file watching is disabled")
-          expect(entry.attributes).toMatchObject({ directory, backend: "inotify" })
-          expect(entry.attributes.error).toMatchObject({
-            message: "inotify limit fs.inotify.max_user_instances reached on this host",
-          })
-        }),
-      { git: true },
-    ).pipe(Effect.provide(logs.layer))
-  })
+  it.live("rejects the subscription instead of hanging", () => failedGitSubscription())
 })
 
 describeWatcher("Watcher", () => {
@@ -346,10 +395,7 @@ describeWatcher("Watcher", () => {
     Effect.gen(function* () {
       const events = yield* EventV2.Service
       const fs = yield* FSUtil.Service
-      const tmp = yield* Effect.acquireRelease(
-        Effect.promise(() => tmpdir()),
-        (tmp) => Effect.promise(() => tmp[Symbol.asyncDispose]()),
-      )
+      const tmp = yield* scopedTmp()
       yield* ready(tmp.path).pipe(provide(tmp.path), Effect.scoped)
       const file = path.join(tmp.path, "after-dispose.txt")
       yield* noUpdate((event) => event.file === file, fs.writeFileString(file, "gone")).pipe(
@@ -428,3 +474,118 @@ describeWatcher("Watcher", () => {
     )
   })
 })
+
+describeBinding("Watcher native layer", () => {
+  it.live("asks the probe before every subscription", () =>
+    scopedTmp().pipe(
+      Effect.flatMap((tmp) =>
+        Effect.gen(function* () {
+          let probes = 0
+          const native = yield* Watcher.Native.pipe(
+            Effect.provide(Watcher.makeNativeLayer(() => Promise.resolve(() => void probes++), "inotify")),
+          )
+          const other = path.join(tmp.path, "other")
+          yield* Effect.promise(() => fs.mkdir(other))
+          const first = yield* Effect.promise(() => native.subscribe(tmp.path, () => {}, []))
+          const second = yield* Effect.promise(() => native.subscribe(other, () => {}, []))
+          expect(probes).toBe(2)
+          yield* Effect.promise(() => Promise.all([first.unsubscribe(), second.unsubscribe()]))
+        }),
+      ),
+    ),
+  )
+
+  describeLinux("on Linux", () => {
+    it.live("keeps no inotify instance of its own", () =>
+      scopedTmp().pipe(
+        Effect.flatMap((tmp) =>
+          Effect.gen(function* () {
+            yield* Effect.promise(() =>
+              Promise.all([fs.mkdir(path.join(tmp.path, "a")), fs.mkdir(path.join(tmp.path, "b"))]),
+            )
+            const native = yield* Watcher.Native.pipe(Effect.provide(Watcher.nativeLayer))
+            const before = inotifyInstances()
+            const subscriptions = yield* Effect.promise(() =>
+              Promise.all([
+                native.subscribe(path.join(tmp.path, "a"), () => {}, []),
+                native.subscribe(path.join(tmp.path, "b"), () => {}, []),
+              ]),
+            )
+            // Starting @parcel/watcher's backend is the only instance this may add
+            expect(inotifyInstances() - before).toBeLessThanOrEqual(1)
+            yield* Effect.promise(() => Promise.all(subscriptions.map((subscription) => subscription.unsubscribe())))
+            expect(inotifyInstances()).toBeLessThanOrEqual(before)
+          }),
+        ),
+      ),
+    )
+
+    // Only the kernel can tell what @parcel/watcher's backend still needs besides an inotify instance, so the real native
+    // layer runs in a child process that has used up all but a few of its file descriptors
+    it.live(
+      "refuses to subscribe when file descriptors run out",
+      () =>
+        Effect.forEach(
+          [
+            { left: 1, failure: "pipe2 failed with EMFILE" },
+            { left: 2, failure: "inotify_init1 failed with EMFILE" },
+          ] as const,
+          ({ left, failure }) =>
+            Effect.promise(() => subscribeWithDescriptorsLeft(left)).pipe(
+              Effect.map((result) => {
+                expect(result.exitCode, result.output).toBe(0)
+                expect(result.output).toContain(failure)
+              }),
+            ),
+        ),
+      // Each case starts a fresh runtime in a child process
+      90_000,
+    )
+  })
+})
+
+// Subscribes through the real native layer in a child process left with only `left` file descriptors
+async function subscribeWithDescriptorsLeft(left: number) {
+  const tmp = await tmpdir()
+  try {
+    const script = path.join(tmp.path, "subscribe.ts")
+    await fs.writeFile(script, subscribeSource(left, tmp.path))
+    // A shortage that the probe misses hangs the child, so it is killed rather than awaited forever
+    const child = Bun.spawn(["sh", "-c", 'ulimit -n 256 2>/dev/null; exec "$2" "$1"', "sh", script, process.execPath], {
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    const killer = setTimeout(() => child.kill(), 30_000)
+    const [output, errors] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()])
+    const exitCode = await child.exited
+    clearTimeout(killer)
+    return { exitCode, output: output + errors }
+  } finally {
+    await tmp[Symbol.asyncDispose]()
+  }
+}
+
+function subscribeSource(left: number, directory: string) {
+  return `
+    import { closeSync, openSync } from "fs"
+    import { Effect } from ${JSON.stringify(import.meta.resolve("effect"))}
+    import { Watcher } from ${JSON.stringify(path.join(import.meta.dir, "../../src/filesystem/watcher.ts"))}
+    const native = await Watcher.Native.pipe(Effect.provide(Watcher.nativeLayer), Effect.runPromise)
+    const held = []
+    for (;;) {
+      try {
+        held.push(openSync("/dev/null", "r"))
+      } catch {
+        break
+      }
+    }
+    for (let i = 0; i < ${left}; i++) closeSync(held.pop())
+    try {
+      const subscription = await native.subscribe(${JSON.stringify(directory)}, () => {}, [])
+      await subscription.unsubscribe()
+      console.log("RESULT subscribed")
+    } catch (error) {
+      console.log("RESULT " + error.message)
+    }
+  `
+}

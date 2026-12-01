@@ -4,8 +4,8 @@ export * as Watcher from "./watcher"
 import { createWrapper } from "@parcel/watcher/wrapper"
 import type ParcelWatcher from "@parcel/watcher"
 import { Cause, Context, Effect, Layer, Schema } from "effect"
-import { watch } from "fs"
 import path from "path"
+import { getSystemErrorName } from "util"
 import { Config } from "../config"
 import { EventV2 } from "../event"
 import { Flag } from "../flag/flag"
@@ -62,9 +62,7 @@ export interface Interface {}
 export class Service extends Context.Service<Service, Interface>()("@opencode/v2/FileWatcher") {}
 
 export interface NativeInterface {
-  /** Resolves with the error that rules the native watcher out for a directory, if there is one. */
-  readonly check: (directory: string) => Effect.Effect<Error | undefined>
-  /** Only safe to call once `check` resolved without an error. */
+  /** Rejects instead of hanging when the platform watcher cannot be started on this host. */
   readonly subscribe: (
     directory: string,
     callback: ParcelWatcher.SubscribeCallback,
@@ -74,34 +72,93 @@ export interface NativeInterface {
 
 export class Native extends Context.Service<Native, NativeInterface>()("@opencode/v2/FileWatcher/Native") {}
 
-// @parcel/watcher's subscribe hangs its calling thread when inotify fails to start; fs.watch reports the failure
-function inotifyFailure(directory: string) {
-  try {
-    const probe = watch(directory, { recursive: false }, () => {})
-    probe.on("error", () => {})
-    probe.close()
-  } catch (error) {
-    const code = error instanceof Error && "code" in error ? error.code : undefined
-    if (code === "EMFILE" || code === "ENOSPC") {
-      const limit = code === "EMFILE" ? "fs.inotify.max_user_instances" : "fs.inotify.max_user_watches"
-      return new Error(`inotify limit ${limit} reached on this host`, { cause: error })
-    }
+type InotifyProbe = () => Error | undefined
+
+// @parcel/watcher's inotify backend never answers once one of these calls has failed, so each is tried before it runs
+export function startFailure(call: "pipe2" | "inotify_init1", errno: number) {
+  const code = getSystemErrorName(-errno)
+  const causes: Record<string, string | undefined> = {
+    EPERM: `${call} is denied by the sandbox policy`,
+    ENFILE: "the system has run out of file descriptors",
+    ENOMEM: "the kernel is out of memory",
+    EMFILE:
+      call === "pipe2"
+        ? "the process has no file descriptor left"
+        : "this user's inotify instances or the process' file descriptors are exhausted (see fs.inotify.max_user_instances)",
+    ENOSYS: `${call} is not provided by this kernel`,
   }
-  return undefined
+  return new Error(`${call} failed with ${code}: ${causes[code] ?? "the watcher cannot start on this host"}`)
 }
 
-export const nativeLayer = Layer.succeed(
-  Native,
-  Native.of({
-    check: (directory) =>
-      getBackend() === "inotify" ? Effect.sync(() => inotifyFailure(directory)) : Effect.succeed(undefined),
-    subscribe: (directory, callback, ignore) => {
-      const w = watcher()
-      if (!w) throw new Error("no native file watcher binding")
-      return w.subscribe(directory, callback, { ignore, backend: getBackend() })
-    },
-  }),
-)
+// O_CLOEXEC, O_NONBLOCK and their IN_ counterparts share these bits on Linux
+const CLOEXEC = 0x80000
+const NONBLOCK = 0x800
+
+// Bun's fs.watch never releases its inotify instance, so the probe makes the calls itself and closes the descriptors again
+async function loadInotifyProbe(names: string[]): Promise<InotifyProbe> {
+  const { dlopen, FFIType, read } = await import("bun:ffi")
+  const failures: unknown[] = []
+  for (const name of names) {
+    try {
+      const libc = dlopen(name, {
+        pipe2: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+        inotify_init1: { args: [FFIType.i32], returns: FFIType.i32 },
+        close: { args: [FFIType.i32], returns: FFIType.i32 },
+        __errno_location: { args: [], returns: FFIType.ptr },
+      })
+      return () => {
+        const errno = () => read.i32(libc.symbols.__errno_location()!, 0)
+        // The same calls with the same flags in the same order as the backend's start()
+        const pipe = new Int32Array(2)
+        if (libc.symbols.pipe2(pipe, CLOEXEC | NONBLOCK) === -1) return startFailure("pipe2", errno())
+        const fd = libc.symbols.inotify_init1(CLOEXEC | NONBLOCK)
+        const failure = fd === -1 ? startFailure("inotify_init1", errno()) : undefined
+        for (const open of fd === -1 ? pipe : [...pipe, fd]) libc.symbols.close(open)
+        return failure
+      }
+    } catch (cause) {
+      failures.push(cause)
+    }
+  }
+  throw failures.length === 1 ? failures[0] : new AggregateError(failures)
+}
+
+const unchecked =
+  (cause: unknown): InotifyProbe =>
+  () =>
+    new Error("inotify cannot be checked on this host, so its watcher is not started", { cause })
+
+const musl: Record<string, string> = { arm64: "aarch64", x64: "x86_64" }
+
+// Resolves to the probe, or to one that reports why inotify cannot be checked here
+export const inotifyProbe = (
+  names: string[] = ["libc.so.6", `libc.musl-${musl[process.arch]}.so.1`],
+): Promise<InotifyProbe> => loadInotifyProbe(names).catch(unchecked)
+
+const inotifyInit = lazy(() => inotifyProbe())
+
+export const makeNativeLayer = (
+  load: () => Promise<InotifyProbe>,
+  backend: ParcelWatcher.BackendType | undefined = getBackend(),
+) =>
+  Layer.succeed(
+    Native,
+    Native.of({
+      subscribe: (directory, callback, ignore) =>
+        Effect.gen(function* () {
+          if (backend === "inotify") {
+            // @parcel/watcher's subscribe never returns when its backend fails to start
+            const failure = (yield* Effect.promise(load))()
+            if (failure) return yield* Effect.fail(failure)
+          }
+          const w = watcher()
+          if (!w) return yield* Effect.fail(new Error("no native file watcher binding"))
+          return yield* Effect.promise(() => w.subscribe(directory, callback, { ignore, backend }))
+        }).pipe(Effect.runPromise),
+    }),
+  )
+
+export const nativeLayer = makeNativeLayer(inotifyInit)
 
 export const layer = Layer.effect(
   Service,
@@ -119,21 +176,6 @@ export const layer = Layer.effect(
     }
 
     if (!watcher()) return Service.of({})
-
-    // Same conditions as the subscriptions below, so directories with nothing to watch stay silent
-    const workdir = yield* Flag.OPENCODE_EXPERIMENTAL_FILEWATCHER
-    if (workdir || location.vcs?.type === "git") {
-      const failure = yield* (yield* Native).check(location.directory)
-      if (failure) {
-        yield* Effect.logError("watcher backend unavailable, file watching is disabled", {
-          directory: location.directory,
-          platform: process.platform,
-          backend,
-          error: failure,
-        })
-        return Service.of({})
-      }
-    }
 
     const native = yield* Native
     yield* Effect.logInfo("watcher backend", { directory: location.directory, platform: process.platform, backend })
@@ -156,12 +198,13 @@ export const layer = Layer.effect(
     }
 
     const subscribe = (directory: string, ignore: string[]) => {
-      const pending = native.subscribe(directory, callback, ignore)
-      return Effect.promise(() => pending).pipe(
+      // Started inside the effect: a promise rejected before the effect observes it is reported by Bun as unhandled
+      let pending: Promise<ParcelWatcher.AsyncSubscription> | undefined
+      return Effect.promise(() => (pending ??= native.subscribe(directory, callback, ignore))).pipe(
         Effect.tap((subscription) => Effect.sync(() => subscriptions.push(subscription))),
         Effect.timeout(SUBSCRIBE_TIMEOUT_MS),
         Effect.catchCause((cause) => {
-          pending.then((subscription) => subscription.unsubscribe()).catch(() => {})
+          pending?.then((subscription) => subscription.unsubscribe()).catch(() => {})
           return Effect.logError("failed to subscribe", { directory, cause: Cause.pretty(cause) })
         }),
       )
@@ -170,7 +213,7 @@ export const layer = Layer.effect(
     const config = (yield* (yield* Config.Service).entries())
       .filter((entry): entry is Config.Document => entry.type === "document")
       .flatMap((item) => item.info.watcher?.ignore ?? [])
-    if (workdir) {
+    if (yield* Flag.OPENCODE_EXPERIMENTAL_FILEWATCHER) {
       yield* Effect.forkScoped(
         subscribe(location.directory, [...Ignore.PATTERNS, ...config, ...protecteds(location.directory)]),
       )

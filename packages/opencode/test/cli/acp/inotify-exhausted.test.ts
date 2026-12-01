@@ -6,8 +6,8 @@ import { Effect } from "effect"
 import { cliIt } from "../../lib/cli-process"
 import { createAcpClient, initialize, newSession, verifierConfig } from "./helpers"
 
-// Set only in a container where inotify_init fails; see docs/FILEWATCHER-INOTIFY-HANG-2026-12-01.md
-const describeExhausted = process.env.OPENCODE_TEST_INOTIFY_EXHAUSTED ? describe : describe.skip
+// Set to 1 only in a container where inotify_init1 fails; see docs/FILEWATCHER-INOTIFY-HANG-2026-12-01.md
+const describeExhausted = process.env.OPENCODE_TEST_INOTIFY_EXHAUSTED === "1" ? describe : describe.skip
 
 describeExhausted("opencode acp startup subprocess with an exhausted inotify backend", () => {
   cliIt.live(

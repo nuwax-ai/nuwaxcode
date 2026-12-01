@@ -7,13 +7,13 @@
 ### 🐛 修复
 
 - **ACP 子智能体权限询问转发**：Task 派生的子会话（不在 ACP 会话注册表内）发出的 permission ask 此前被 `acp/permission.ts` 静默丢弃，导致子智能体无限等待、父会话 Task 卡死。现沿 `parentID` 链上溯，以已注册祖先会话身份转发 `session/request_permission`（上游 v1.18.20 已修 `opencode run` 模式同类问题，ACP 路径上游至今未修）；无法解析到任何已注册祖先的 ask 改为快速 `reject` 并输出 warn 日志，不再无限挂起。
-- **inotify 耗尽时 agent 启动不再卡死**：宿主机的 `fs.inotify.max_user_instances` 配额被占满时，工作目录是 git 仓库的 agent（`nuwaxcode acp`）此前在输出 `watcher backend ... backend=inotify` 之后主线程永久卡住，`session/new` / `session/load` 都不返回，最终被客户端超时杀掉。原因是 `@parcel/watcher` 的原生 `subscribe` 在 inotify 初始化失败时会无限等待自己的后台线程启动。现在 Linux 上订阅前会先探测 inotify 是否可用；不可用时跳过文件监听、输出一条写明上限名称的 ERROR 日志，然后正常启动（代价是分支切换后界面不会自动刷新，调大上限并重启 agent 后恢复）。详见 `docs/FILEWATCHER-INOTIFY-HANG-2026-12-01.md`。
+- **Linux 上文件监听不可用时 agent 启动不再卡死**：宿主机的 `fs.inotify.max_user_instances` 配额被占满、inotify 被沙箱策略禁用、或进程的文件描述符耗尽时，工作目录是 git 仓库的 agent（`nuwaxcode acp`）此前在输出 `watcher backend ... backend=inotify` 之后主线程永久卡住，`session/new` / `session/load` 都不返回，最终被客户端超时杀掉。原因是 `@parcel/watcher` 的原生 `subscribe` 在 inotify 后端启动失败时会无限等待自己的后台线程启动。现在 Linux 上每次订阅前，会先按同样的顺序和参数调用一次 `pipe2` 和 `inotify_init1` 并立即释放；任何一步失败就放弃该订阅、输出一条写明是哪个调用、错误码和原因的 ERROR 日志（`failed to subscribe`），agent 照常启动，不额外占用 inotify 配额。代价是这台主机上分支切换后界面不会自动刷新；调大上限之后，新建的 location 自动恢复监听。详见 `docs/FILEWATCHER-INOTIFY-HANG-2026-12-01.md`。
 
 ### ✨ 新特性 / 改进
 
 - **权限询问有界等待**：新增 `experimental.permission_ask_timeout_ms` 配置（默认 1800000 即 30 分钟，`0` 禁用）。无人应答的 permission ask 超时后按 `reject` 收场并发布 `permission.replied` 终态事件，任何路由缺口从"永久挂死"变为"快速失败"。
 - **darwin 产物修复（CI 重签）**：Linux 交叉编译的 darwin 二进制所带 linker-signed ad-hoc 签名在 macOS 上校验不过（exec 即 SIGKILL，存量问题，1.17.8 同样受影响；仅影响 darwin，Linux/Windows 不受影响）。CI 在打包前用 rcodesign（apple-codesign 0.29.0，校验 sha256）对 `dist/darwin-*/bin/opencode` 重新 ad-hoc 签名。
-- **插件依赖安装关闭 npm audit**：后台安装插件依赖（`@npmcli/arborist` 的 `reify`）时显式传 `audit: false`，覆盖 `.npmrc` / 环境变量中的 `audit` 设置。此前 `reify` 返回前必须等 audit 报告生成，冷缓存首次安装时这一步会同步占满 JS 主线程（排查中实测 46–83 秒），这段时间主线程无法处理其它任务。
+- **插件依赖安装关闭 npm audit**：后台安装插件依赖（`@npmcli/arborist` 的 `reify`）时显式传 `audit: false`，覆盖 `.npmrc` / 环境变量中的 `audit` 设置。此前 `reify` 返回前必须等 audit 报告生成，冷缓存首次安装时这一步会同步占满 JS 主线程（排查中实测 46–83 秒），这段时间主线程无法处理其它任务。audit 报告此前从未被读取，关闭它不减少任何实际生效的安全检查。
 
 ---
 

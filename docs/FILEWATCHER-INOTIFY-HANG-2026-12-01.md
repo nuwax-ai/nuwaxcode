@@ -28,7 +28,7 @@
 | 代码 | 工作目录是 git 仓库时，agent 启动时会在主线程同步订阅 `.git` 目录 |
 | 依赖 | `@parcel/watcher` 的 inotify 后端启动失败时，`subscribe()` 在调用它的线程上永久等待 |
 
-修复的做法：在 Linux 上订阅之前先探测 inotify 是否可用，不可用就跳过订阅并记录错误日志，agent 照常启动。
+修复的做法：在 Linux 上每次订阅之前，先按 `@parcel/watcher` 启动 inotify 后端时的顺序调用一遍 `pipe2` 和 `inotify_init1` 并立即释放；任何一步失败就跳过这次订阅并记录错误日志，agent 照常启动。
 
 ---
 
@@ -58,7 +58,7 @@
 
 - `binding.subscribe()` 在调用它的线程上构造 `SubscribeRunner`，其中的 `getBackend()` 会调用 `Backend::getShared()`。进程内第一次使用某个后端时，它会在**调用线程上**执行 `Backend::run()`（`src/Backend.cc`）。
 - `Backend::run()` 起一个线程运行 `start()`，随后在调用线程上 `mStartedSignal.wait()`，等待后端线程发出"已启动"信号。
-- `InotifyBackend::start()`（`src/linux/InotifyBackend.cc`）的顺序是 `pipe2` → `inotify_init1` → `notifyStarted()` → 事件循环。`inotify_init1` 失败时异常先抛出，后端线程进入 `Backend::handleError()`，而它从不发出"已启动"信号。
+- `InotifyBackend::start()`（`src/linux/InotifyBackend.cc`）的顺序是 `pipe2` → `inotify_init1` → `notifyStarted()` → 事件循环。前两步任何一步失败，异常都会先抛出，后端线程进入 `Backend::handleError()`，而它从不发出"已启动"信号。
 - 于是调用线程（也就是 agent 的主线程）在条件变量上永久等待。
 
 补充几点：
@@ -87,33 +87,44 @@
 
 位置：`packages/core/src/filesystem/watcher.ts`。
 
-- 原生监听器被抽成一个可注入的服务 `Watcher.Native`（`check` + `subscribe`），默认实现 `Watcher.nativeLayer` 仍然使用 `@parcel/watcher`。订阅本身的行为不变，测试可以把它替换掉。
-- watcher 层在确实要做订阅时（工作目录是 git 仓库，或开启了 `OPENCODE_EXPERIMENTAL_FILEWATCHER`），先调用 `check`。Linux 上的 `check` 用运行时自带的 `fs.watch` 对工作目录建一个监听并立即关闭：它依赖同一个 `inotify_init1`，但失败时会同步抛出带错误码的异常（实测 0.2ms），不会阻塞。
-- `check` 报告 `EMFILE`（实例数达到上限）或 `ENOSPC`（watch 数达到上限）时，watcher 层输出一条 ERROR 日志、跳过该目录的全部订阅，并照常完成初始化。
-- 没有任何订阅需要的目录不做探测，避免在耗尽的主机上产生无关的错误日志。
+- 原生监听器被抽成一个可注入的服务 `Watcher.Native`（只有 `subscribe` 一个方法），默认实现 `Watcher.nativeLayer` 仍然使用 `@parcel/watcher`。订阅本身的行为不变，测试可以把它替换掉。
+- 每次 `subscribe` 之前，Linux 上会先做一次探测：通过 Bun FFI 调 libc，按 `InotifyBackend::start()` 的顺序和参数调用 `pipe2(O_CLOEXEC | O_NONBLOCK)` 和 `inotify_init1(IN_NONBLOCK | IN_CLOEXEC)`，随后立即关闭这三个描述符。它只是借用资源随即归还，不保留任何 inotify 实例，agent 进程占用的 inotify 实例数与修复前相同（Linux 容器里实测：修复前 2 个，新方案 2 个；已提交的初版是 3 个）。
+- 任何一步失败，`subscribe` 都以一个写明调用名、错误码和原因的错误拒绝，watcher 层走原有的失败路径：输出一条 ERROR 日志（`failed to subscribe`），放弃这个目录的订阅，照常完成初始化。覆盖的失败包括配额耗尽（`EMFILE`）、进程或系统的文件描述符耗尽（`EMFILE` / `ENFILE`）、内存不足（`ENOMEM`）、被沙箱策略拒绝（`EPERM`）、内核不提供（`ENOSYS`）。
+- 探测发生在每一次订阅之前，所以同一进程里后来的 location（`opencode serve`、桌面应用、TUI 打开新项目），以及 `@parcel/watcher` 的后端被回收之后再次订阅、需要重新启动它的情况，都在保护范围内。取消订阅不在其内，见「局限」第 6 条。
 
-修复后在耗尽环境里的日志（摘自 Linux 容器里的实际运行）：
+修复后在耗尽环境里的日志（摘自 Linux 容器里的实际运行，目录换成了占位符，调用栈有省略）：
 
 ```
-level=ERROR message="watcher backend unavailable, file watching is disabled" directory=<工作目录> platform=linux backend=inotify error="Error: inotify limit fs.inotify.max_user_instances reached on this host (cause: Error: EMFILE: too many open files, watch '<工作目录>')"
+level=ERROR run=3fa044e0 message="failed to subscribe" directory=<工作目录>/.git cause="Error: inotify_init1 failed with EMFILE: this user's inotify instances or the process' file descriptors are exhausted (see fs.inotify.max_user_instances)\n    at <anonymous> (…)"
 ```
 
-代价：这台主机上的文件监听不可用，`vcs.branch.updated` 不再发布，界面不会在分支切换后自动刷新。`edit` / `write` / `apply_patch` 自己发布 `Watcher.Event.Updated`，不受影响。宿主机上限调大之后，新启动的 agent 会自动恢复监听；已经在运行的 agent 不会。
+代价：这台主机上的文件监听不可用，`vcs.branch.updated` 不再发布，界面不会在分支切换后自动刷新。`edit` / `write` / `apply_patch` 自己发布 `Watcher.Event.Updated`，不受影响。宿主机上限调大之后，之后新建的 location 会自动恢复监听；已经建好的 location 不会。
 
-为什么不把订阅放进 Worker：实测 Worker 隔离可行（主线程不再被阻塞，进程也能正常退出），但卡死的 worker 线程无法回收（`terminate()` 永不返回），每次失败都会泄漏一个线程，并且要改动事件通路。这里的根因是一条确定的代码路径，可以用同一个系统调用提前发现，所以选择了改动小得多的探测方案。
+为什么不把订阅放进 Worker：实测 Worker 隔离可行（主线程不再被阻塞，进程也能正常退出），但卡死的 worker 线程无法回收（`terminate()` 永不返回），每次失败都会泄漏一个线程，并且要改动事件通路。这里的根因是一条确定的代码路径，可以用同样的系统调用提前发现，所以选择了改动小得多的探测方案。
+
+为什么探测不借道 `fs.watch`（初版的做法，提交 `546d6129e`；合并前的代码审查发现了下面的缺陷，于是替换）：
+
+- Bun 和 Node 22 的 `fs.watch` 在进程内共用一个 inotify 实例，并且从不释放。用它探测，每个 agent 进程都会多占一个实例直到退出。
+- 宿主机只剩最后一个配额时，探测会先占住它，`@parcel/watcher` 随后的初始化反而失败并卡死。这种情况在修复前本来能正常工作。
+- 进程里只要调用过一次 `fs.watch`，之后的探测就不再触发 `inotify_init1`，形同虚设。
+- 它报出的错误码不可靠：Bun 1.3.13 把 `inotify_add_watch` 的 `ENOSPC` 报成 `EINVAL`，把其它初始化错误统一报成 `ENOMEM`。
+- 它只触发 `inotify_init1`，看不到后端先建的那对管道：进程只剩 1–2 个文件描述符时探测通过，随后仍然卡死。
 
 ### 局限
 
-1. 只覆盖 inotify 后端启动失败（`inotify_init1` 返回 `EMFILE` / `ENOSPC`）。`inotify_add_watch` 失败发生在后端线程里，本来就不会卡死，仍然走原有的 `failed to subscribe` 日志。
-2. 探测与 `@parcel/watcher` 自己调用 `inotify_init1` 之间有一个极小的竞争窗口：如果恰好在这两步之间配额被占满，仍然会卡死。
-3. `InotifyBackend::start()` 里更早的 `pipe2` 失败（进程 fd 耗尽）探测不到。
+1. 探测与 `@parcel/watcher` 自己调用 `pipe2` / `inotify_init1` 之间有一个极小的跨进程竞争窗口：如果恰好在这两步之间配额被别的进程占满，仍然会卡死。
+2. 探测要用 Bun FFI 按 soname 加载 libc（`libc.so.6`，或 musl 的 `libc.musl-<arch>.so.1`）。加载不到时（例如换了运行时）无法探测，这时同样放弃订阅并输出 ERROR 日志，日志里带加载失败的原因。也就是说，这种主机上文件监听会被关掉，而不是带着未经探测的订阅去冒险。
+3. 探测是偏保守的。`@parcel/watcher` 在一个进程里只建一个 inotify 实例，之后的订阅都复用它；探测却每次都试。如果本进程的第一次订阅正好用掉了宿主机的最后一个配额，同一进程里后续 location 的订阅会因为探测失败被放弃，尽管 `@parcel/watcher` 本来可以复用已有的实例。这只发生在配额刚好用满的主机上，调大上限之后新建的 location 自动恢复。
+4. 进程剩余的文件描述符很少时：少于 3 个由探测发现并放弃订阅；剩 3–4 个时探测能通过（借三个还三个），但 `@parcel/watcher` 启动后遍历目录还要再打开描述符，订阅会以它自己报的错误失败并记录日志。两种情况都不会卡死。
+5. 作用域在订阅完成之前就关闭时，还没解析完的原生订阅不会被取消。这是原有问题，与卡死无关；上游 opencode 已经用 `Effect.onInterrupt` 修了。
+6. 取消订阅不受探测保护。`@parcel/watcher` 的后端线程因为读写错误退出之后，`unsubscribe()` 会在调用它的线程上重新创建后端；如果此时配额已经耗尽，关闭 location 时的清理仍然会卡死。这是修复前就有的路径，要“后端出错”和“配额耗尽”同时发生才会触发，本次没有处理。
 
 ---
 
 ## 如何确认是这个问题
 
-1. agent 日志：修复前停在 `watcher backend ... backend=inotify`；修复后出现 `watcher backend unavailable, file watching is disabled`，并且 agent 正常启动。
-2. 在宿主机上统计各用户已占用的 inotify 实例数。如果 agent 运行用户的 `instances` 已经等于 `max_user_instances`，即可确认：
+1. agent 日志：修复前停在 `watcher backend ... backend=inotify`；修复后在这条日志之后多了一条 `failed to subscribe`，`cause` 里写明 `inotify_init1 failed with EMFILE`，并且 agent 正常启动。
+2. 在宿主机上统计各用户已占用的 inotify 实例数。如果 agent 运行用户的 `instances` 已经等于 `max_user_instances`，即可确认。agent 进程自己通常持有 2 个实例：文件搜索索引（`@ff-labs/fff`）一个，文件监听（`@parcel/watcher`）一个：
 
    ```bash
    echo "max_user_instances=$(cat /proc/sys/fs/inotify/max_user_instances)"
@@ -216,10 +227,10 @@ docker run --rm --security-opt "seccomp=$PWD/seccomp-inotify-emfile.json" -v "$P
 
 仓库里有两个默认跳过的测试，只在设置 `OPENCODE_TEST_INOTIFY_EXHAUSTED=1` 时运行：
 
-- `packages/core/test/filesystem/watcher.test.ts`：耗尽时 watcher 层禁用文件监听并记录上述错误日志，而不是卡死。
+- `packages/core/test/filesystem/watcher.test.ts`：耗尽时订阅以错误结束并记录上述日志，而不是卡死。
 - `packages/opencode/test/cli/acp/inotify-exhausted.test.ts`：耗尽时真实的 agent 进程对 git 仓库的 `session/new` 照常返回。
 
-在仓库根目录执行（`seccomp-inotify-emfile.json` 取自上文，不要提交；容器里需要能联网安装依赖，整个过程约 4 分钟）：
+在仓库根目录执行（`seccomp-inotify-emfile.json` 取自上文，不要提交；容器里需要能联网安装依赖，实测约 2 分钟，取决于网络）：
 
 ```bash
 docker run --rm -e OPENCODE_TEST_INOTIFY_EXHAUSTED=1 \
@@ -233,7 +244,9 @@ docker run --rm -e OPENCODE_TEST_INOTIFY_EXHAUSTED=1 \
     cd ../opencode && bun test test/cli/acp/inotify-exhausted.test.ts'
 ```
 
-预期两个用例都是 `(pass)`。在修复前的代码上，第一个用例会让测试进程卡住，第二个用例会在 15 秒后以 `TimeoutError` 失败。
+预期两个用例都是 `(pass)`。把 `packages/core/src/filesystem/watcher.ts` 换回修复前的版本再跑同一个命令：`session/new` 那个用例会以 `TimeoutError` 失败，因为 agent 卡在了 `session/new` 上。core 的耗尽用例用到修复后才有的接口，不能这样对照；把修复里的探测去掉再跑，它也不会通过。
+
+`-t exhausted` 不能省：这个文件里其它需要原生 binding 的用例要做真实的订阅，在 inotify 不可用的容器里会卡住。
 
 ---
 
@@ -262,35 +275,60 @@ sudo sysctl -w fs.inotify.max_user_instances=1024
 | 事项 | 说明 |
 |------|------|
 | 向上游反馈 | 向 parcel-bundler/watcher 提 issue，附上「最小复现」和「依赖侧」里的源码路径。这是治本的办法，但取决于上游 |
-| 更强的隔离 | 如果将来出现探测覆盖不到的卡死，再考虑把 `@parcel/watcher` 的订阅放进 Worker 并加超时 |
-| 合并上游代码时留意 | 上游 opencode 已经把条目级监听改为 `fs.watch`，只有递归目录才用 `@parcel/watcher` |
+| 订阅泄漏 | 订阅完成之前作用域就关闭时，原生订阅不会被取消（见「局限」第 5 条）。可以按上游的做法，在订阅被中断时等挂起的 Promise 解析后再 `unsubscribe` |
+| 更强的隔离 | 如果将来出现探测覆盖不到的卡死（例如「局限」第 1 条的竞争窗口、第 6 条的 `unsubscribe`），再考虑把 `@parcel/watcher` 的调用放进 Worker 并加超时 |
+| 合并上游代码时留意 | 上游 opencode 已经把条目级监听改为 `fs.watch`，只有递归目录才用 `@parcel/watcher`；那种做法下默认路径根本不会调用 `@parcel/watcher`。本次没有采用它，因为这里无法验证 Windows 上 `fs.watch` 的行为 |
 
 ---
 
 ## 验证状态
 
-已验证（2026-12-01）：
+已验证（2026-12-01，Linux 容器；除特别说明外，用的都是仓库的真实代码和 Linux 原生 binding）：
 
 - 「根因分析 · 代码侧」列出的代码路径（行号、默认值、调用方式）已对照修复前的源码核对；「依赖侧」的路径已对照 `@parcel/watcher@2.5.1` 包内的原生源码核对。
 - 「最小复现」第 1–3 节在 Docker 里用 Node 22 实际执行过，`@parcel/watcher@2.5.1` 与 `@parcel/watcher@2.6.0` 各跑了对照组和实验组。
-- 修复在 Linux 容器里用仓库的真实代码和 Linux 原生 binding 验证过（Bun 1.3.13，linux-arm64，seccomp 让 `inotify_init` / `inotify_init1` 返回 `EMFILE`）：
+- 修复后的 agent：以 `acp` 模式启动、对 git 仓库执行 `session/new`。从源码运行的结果如下，Bun 1.3.13 和 1.4.5 相同：
 
-  | 代码 | inotify | watcher 测试 | agent（`acp`） |
-  |------|---------|--------------|----------------|
-  | 修复前 | 可用 | 6 个全过 | `session/new` 1.5 秒返回 |
-  | 修复前 | 耗尽 | 测试进程卡死，被 `timeout` 杀掉 | 输出 `watcher backend ... backend=inotify` 后，`session/new` 20 秒内无响应 |
-  | 修复后 | 可用 | 11 过、1 跳过（耗尽用例） | `session/new` 1.5 秒返回 |
-  | 修复后 | 耗尽 | 耗尽用例 0.5 秒通过；整个文件 31 秒跑完，不再卡死 | 输出 ERROR 日志后，`session/new` 1.4 秒返回 |
+  | 环境 | 修复前 | 修复后 |
+  |------|--------|--------|
+  | inotify 可用 | 2 秒内返回，占用 2 个实例 | 2 秒内返回，占用 2 个实例 |
+  | `inotify_init1` 返回 `EMFILE`（seccomp，内核强制） | 20 秒内无响应 | 输出 ERROR 日志，2 秒内返回 |
+  | `inotify_init1` 返回 `EPERM`（seccomp，内核强制，相当于被沙箱拒绝） | 20 秒内无响应 | 输出 ERROR 日志，2 秒内返回 |
+  | 配额剩 3 个（模拟） | 2 秒内返回 | 2 秒内返回 |
+  | 配额剩 2 个（模拟，刚好够用） | 2 秒内返回 | 2 秒内返回 |
+  | 配额剩 1 个（模拟） | 20 秒内无响应 | 输出 ERROR 日志，2 秒内返回，只占用搜索索引那 1 个实例 |
+  | 配额耗尽（模拟） | 20 秒内无响应 | 输出 ERROR 日志，2 秒内返回 |
 
-- `packages/core/test/filesystem/watcher.test.ts` 里「Watcher availability」的 5 个用例用假的原生监听器覆盖了禁用、正常订阅、订阅被拒绝、无订阅时不探测，不需要原生 binding。变异验证：去掉探测、只记日志不返回、对所有目录都探测、把其它错误也当成不可用，这四种改法都会让测试失败（最后一种只在 Linux 上测得到）。
-- 「最小复现」第 4 节的命令按文档原样执行过。
-- 「如何确认是这个问题」一节的统计脚本已在 Linux 容器里跑通。
+  Bun 1.4.5 的 linux-amd64（在 arm64 机器上模拟运行）下，inotify 可用、`EMFILE`、`EPERM` 三种环境的结果相同。用仓库的构建脚本在本机编出的 linux-arm64 二进制（`bun run script/build.ts --single --skip-embed-web-ui`）在上述七种环境里的结果也与表中「修复后」一列相同。
+
+- 探测本身：glibc 和 musl（alpine 镜像）上各连续调用 2000 次，inotify 可用、`EMFILE`、`EPERM` 三种情况下都不遗留文件描述符或 inotify 实例。
+- 进程剩余的文件描述符（真实的内核上限：先把描述符用到只剩 N 个，再通过原生监听器订阅一个目录）：
+
+  | 剩余 | 修复前 | 已提交的初版 | 修复后 |
+  |------|--------|--------------|--------|
+  | 6 个及以上 | 正常订阅 | 正常订阅 | 正常订阅 |
+  | 5 个 | `@parcel/watcher` 报 `Too many open files`，订阅失败 | 正常订阅 | 正常订阅 |
+  | 4 个 | `@parcel/watcher` 报 `Too many open files`，订阅失败 | 同左 | 同左 |
+  | 3 个 | 卡死 | `@parcel/watcher` 报 `Too many open files`，订阅失败 | 同左 |
+  | 2 个 | 卡死 | 卡死 | 探测报 `inotify_init1 failed with EMFILE`，订阅被拒绝 |
+  | 1 个 | 卡死 | 订阅被拒绝 | 探测报 `pipe2 failed with EMFILE`，订阅被拒绝 |
+  | 0 个 | 卡死 | 订阅被拒绝 | 探测报 `pipe2 failed with EMFILE`，订阅被拒绝 |
+
+  “订阅失败”和“订阅被拒绝”都不会卡死：前者是 `@parcel/watcher` 在后端启动之后自己报的错，后者是探测拦下的。修复前至少要剩 6 个才能订阅，修复后剩 5 个就可以；表里没有哪一行是修复前能正常订阅、修复后反而不能的。
+- 同一进程先后打开两个 location、其间配额被别的进程用完：第二个 location 的订阅被探测拒绝，不卡死。
+- `packages/core/test/filesystem/watcher.test.ts`：Linux 上整个文件 17 过、1 跳过（耗尽用例，需要上面的大门控变量）；macOS 上 12 过、5 跳过、1 个失败。跳过的是耗尽用例和只在 Linux 上运行的 4 个；失败的 `Watcher > publishes .git/HEAD events` 是修复前就有的平台差异（macOS 上期望 `change` 实得 `add`）。不需要原生 binding 的用例覆盖了禁用、正常订阅、订阅被拒绝时的日志、探测失败和无法探测时的拒绝。
+- 变异验证：下面这些改法都会让测试失败——不探测、忽略探测结果、只探测一次、四种错误的错误说明（只在 Linux 上测得到）、无法探测时放行、丢掉无法探测的原因、把原生订阅挪到 effect 之外（被拒绝的 Promise 会被 Bun 当成未捕获的错误报出来）、探测里去掉 `pipe2`（Linux）、探测后不关闭描述符（Linux）。有两个改法没有测试覆盖：超时之后取消迟到的订阅（要等满 10 秒）；第一个 libc 名字加载失败后不再尝试第二个（只在第一个名字不存在的主机上有区别）。
+- 「局限」第 1 条和第 3 条各用模拟配额复现过：「最小复现」第 4 节的命令按文档原样执行过；「如何确认」一节的统计脚本在 Linux 容器里跑通。
 
 未验证或只是推断：
 
-- 用的是 seccomp 模拟的 `EMFILE`，不是真实配额耗尽的宿主机。
-- agent 是在容器里从源码运行的（`bun run --conditions=browser src/index.ts acp`，与 `dev` 脚本一致），不是编译后的发布二进制。探测用的是运行时自带的 `fs.watch`，不经过 `@parcel/watcher` 的加载路径，预期在发布件上行为相同，但没有实测。
-- 「局限」里列的三点没有构造场景验证。
+- 配额边界用的是 `LD_PRELOAD` 模拟：让进程内每一次 `inotify_init1` 都按剩余配额判定。失败本身另由 seccomp 在内核层面强制过，但没有在真实配额耗尽的宿主机上跑过。
+- linux-amd64 是在 arm64 机器上模拟运行的，不是真实的 x86 机器。
+- musl 只验证了探测本身：把探测的源码原样提取出来，在 alpine 镜像里用 Bun 1.4.5 运行。没有在 musl 环境里运行整个 agent，也没有验证 musl 版的发布二进制。
+- 编译后的二进制是本机用构建脚本编出来的 linux-arm64 版本，不是 CI 产出的发布件；linux-amd64 的二进制没有验证。
+- macOS 和 Windows 不走 inotify 后端，探测不会执行。只确认了 macOS 上 watcher 测试与修复前一致；Windows 没有运行过，那里错误说明的用例被跳过（Windows 的 Bun 不按 Linux 的编号解释 errno）。
+- 「局限」第 2 条（libc 无法加载）只验证了错误和日志里的原因（用一个不存在的库名触发），没有在真实的 Linux 主机上遇到过这种情形。
+- 「局限」第 4 条里剩 3–4 个描述符的情况只在 glibc 上验证过。
 - 环境侧的 sysctl 命令是标准用法，没有在目标宿主机上执行过。
 - 没有向 parcel-bundler/watcher 提 issue。
 
