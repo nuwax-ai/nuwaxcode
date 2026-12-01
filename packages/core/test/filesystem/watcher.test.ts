@@ -191,6 +191,9 @@ function eventually(condition: () => boolean) {
   }).pipe(Effect.timeout("2 seconds"))
 }
 
+// Subscriptions are forked, so they reach the native watcher only after this effect has yielded for a while
+const settled = () => Effect.sleep("20 millis")
+
 type LogEntry = ReturnType<typeof Logger.formatStructured.log>
 
 // Attributes passed as the second argument of a log call end up next to the text inside `message`
@@ -301,17 +304,35 @@ describeBinding("Watcher subscriptions", () => {
       (_directory) =>
         Effect.gen(function* () {
           yield* Watcher.Service
-          // Subscriptions are forked, so they reach the native watcher only after this effect yields for a while
-          yield* Effect.sleep("20 millis")
+          yield* settled()
           expect(fake.subscriptions).toEqual([])
         }),
       { flags: { OPENCODE_EXPERIMENTAL_FILEWATCHER: "false" }, native: fake.native },
     )
   })
 
+  it.live("subscribes to nothing while the watcher is disabled by its flag", () => {
+    const fake = fakeNative()
+    return withTmp(
+      (_directory) =>
+        Effect.gen(function* () {
+          yield* Watcher.Service
+          yield* settled()
+          expect(fake.subscriptions).toEqual([])
+        }),
+      { git: true, flags: { OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER: "true" }, native: fake.native },
+    )
+  })
+
   it.live("logs and keeps running when the native watcher cannot be started", () =>
     failedGitSubscription({ native: fakeNative(Watcher.startFailure("inotify_init1", 24)).native }),
   )
+})
+
+describe("Watcher.libcSoname", () => {
+  test("is the bare name of a libc, never a path", () => {
+    expect(Watcher.libcSoname()).toMatch(/^libc\.(so\.6|musl-[a-z0-9_]+\.so\.1)$/)
+  })
 })
 
 describe("Watcher.makeNativeLayer", () => {
@@ -334,7 +355,7 @@ describe("Watcher.makeNativeLayer", () => {
   )
 
   it.live("refuses to subscribe when inotify cannot be checked on this host, naming the reason", () =>
-    subscribeFailure(() => Watcher.inotifyProbe(["libc.not-installed.so.9"])).pipe(
+    subscribeFailure(() => Watcher.inotifyProbe("libc.not-installed.so.9")).pipe(
       Effect.map((error) =>
         expect(error).toMatchObject({
           message: "inotify cannot be checked on this host, so its watcher is not started",

@@ -32,6 +32,7 @@ export const Event = {
 
 const watcher = lazy((): typeof import("@parcel/watcher") | undefined => {
   try {
+    // Keep the name a constant expression: the bundler resolves the binding from it and embeds it in the executable
     const libc = typeof OPENCODE_LIBC === "undefined" ? undefined : OPENCODE_LIBC
     const binding = require(
       `@parcel/watcher-${process.platform}-${process.arch}${process.platform === "linux" ? `-${libc || "glibc"}` : ""}`,
@@ -95,32 +96,24 @@ const CLOEXEC = 0x80000
 const NONBLOCK = 0x800
 
 // Bun's fs.watch never releases its inotify instance, so the probe makes the calls itself and closes the descriptors again
-async function loadInotifyProbe(names: string[]): Promise<InotifyProbe> {
+async function loadInotifyProbe(name: string): Promise<InotifyProbe> {
   const { dlopen, FFIType, read } = await import("bun:ffi")
-  const failures: unknown[] = []
-  for (const name of names) {
-    try {
-      const libc = dlopen(name, {
-        pipe2: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
-        inotify_init1: { args: [FFIType.i32], returns: FFIType.i32 },
-        close: { args: [FFIType.i32], returns: FFIType.i32 },
-        __errno_location: { args: [], returns: FFIType.ptr },
-      })
-      return () => {
-        const errno = () => read.i32(libc.symbols.__errno_location()!, 0)
-        // The same calls with the same flags in the same order as the backend's start()
-        const pipe = new Int32Array(2)
-        if (libc.symbols.pipe2(pipe, CLOEXEC | NONBLOCK) === -1) return startFailure("pipe2", errno())
-        const fd = libc.symbols.inotify_init1(CLOEXEC | NONBLOCK)
-        const failure = fd === -1 ? startFailure("inotify_init1", errno()) : undefined
-        for (const open of fd === -1 ? pipe : [...pipe, fd]) libc.symbols.close(open)
-        return failure
-      }
-    } catch (cause) {
-      failures.push(cause)
-    }
+  const libc = dlopen(name, {
+    pipe2: { args: [FFIType.ptr, FFIType.i32], returns: FFIType.i32 },
+    inotify_init1: { args: [FFIType.i32], returns: FFIType.i32 },
+    close: { args: [FFIType.i32], returns: FFIType.i32 },
+    __errno_location: { args: [], returns: FFIType.ptr },
+  })
+  return () => {
+    const errno = () => read.i32(libc.symbols.__errno_location()!, 0)
+    // The same calls with the same flags in the same order as the backend's start()
+    const pipe = new Int32Array(2)
+    if (libc.symbols.pipe2(pipe, CLOEXEC | NONBLOCK) === -1) return startFailure("pipe2", errno())
+    const fd = libc.symbols.inotify_init1(CLOEXEC | NONBLOCK)
+    const failure = fd === -1 ? startFailure("inotify_init1", errno()) : undefined
+    for (const open of fd === -1 ? pipe : [...pipe, fd]) libc.symbols.close(open)
+    return failure
   }
-  throw failures.length === 1 ? failures[0] : new AggregateError(failures)
 }
 
 const unchecked =
@@ -130,10 +123,17 @@ const unchecked =
 
 const musl: Record<string, string> = { arm64: "aarch64", x64: "x86_64" }
 
+// Bun's dlopen falls back to <cwd>/<name> when a bare name is not found, where a project could plant a library. So only
+// the running libc's own soname is ever passed to it, chosen by the same rule as the binding above.
+export function libcSoname() {
+  const arch = musl[process.arch]
+  const libc = typeof OPENCODE_LIBC === "undefined" ? undefined : OPENCODE_LIBC
+  return arch && libc === "musl" ? `libc.musl-${arch}.so.1` : "libc.so.6"
+}
+
 // Resolves to the probe, or to one that reports why inotify cannot be checked here
-export const inotifyProbe = (
-  names: string[] = ["libc.so.6", `libc.musl-${musl[process.arch]}.so.1`],
-): Promise<InotifyProbe> => loadInotifyProbe(names).catch(unchecked)
+export const inotifyProbe = (name: string = libcSoname()): Promise<InotifyProbe> =>
+  loadInotifyProbe(name).catch(unchecked)
 
 const inotifyInit = lazy(() => inotifyProbe())
 
