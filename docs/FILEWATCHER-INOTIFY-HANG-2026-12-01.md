@@ -320,7 +320,8 @@ sudo sysctl -w fs.inotify.max_user_instances=1024
 
   “订阅失败”和“订阅被拒绝”都不会卡死：前者是 `@parcel/watcher` 在后端启动之后自己报的错，后者是探测拦下的。修复前至少要剩 6 个才能订阅，修复后剩 5 个就可以；表里没有哪一行是修复前能正常订阅、修复后反而不能的。
 - 同一进程先后打开两个 location、其间配额被别的进程用完：第二个 location 的订阅被探测拒绝，不卡死。
-- `packages/core/test/filesystem/watcher.test.ts`：Linux 上整个文件 19 过、1 跳过（耗尽用例，需要上面的大门控变量）；macOS 上 14 过、5 跳过、1 个失败。跳过的是耗尽用例和只在 Linux 上运行的 4 个；失败的 `Watcher > publishes .git/HEAD events` 是修复前就有的平台差异（macOS 上期望 `change` 实得 `add`）。`Watcher subscriptions` 下的用例用假的原生监听器覆盖了禁用、正常订阅、订阅被拒绝时的日志（它们要求原生 binding 存在，但不做真实订阅）；`Watcher.makeNativeLayer` 下的两个用例不需要 binding，覆盖了探测失败和无法探测时的拒绝。
+- `packages/core/test/filesystem/watcher.test.ts`：Linux 上整个文件 19 过、1 跳过（耗尽用例，需要上面的大门控变量）；macOS 上 14 过、5 跳过、1 个失败。
+- Windows 11（x64，Bun 1.3.13）：`packages/core/test/filesystem/watcher.test.ts` 与 `test/npm.test.ts` 一起 19 过、6 跳过（Linux 专属的用例，以及要求原生 binding 的符号链接用例）、0 失败；`packages/core` 的类型检查通过；用仓库的构建脚本在本机编出的 windows-x64 二进制能启动，ACP 端到端里日志显示 `watcher backend ... backend=windows`，`session/new` 正常返回。跳过的是耗尽用例和只在 Linux 上运行的 4 个；失败的 `Watcher > publishes .git/HEAD events` 是修复前就有的平台差异（macOS 上期望 `change` 实得 `add`）。`Watcher subscriptions` 下的用例用假的原生监听器覆盖了禁用、正常订阅、订阅被拒绝时的日志（它们要求原生 binding 存在，但不做真实订阅）；`Watcher.makeNativeLayer` 下的两个用例不需要 binding，覆盖了探测失败和无法探测时的拒绝。
 - 变异验证：下面这些改法都会让测试失败——不探测、忽略探测结果、只探测一次、四种错误的错误说明（只在 Linux 上测得到）、无法探测时放行、丢掉无法探测的原因、把原生订阅挪到 effect 之外（那个被拒绝的 Promise 会让用例失败）、去掉禁用开关的判断、探测里去掉 `pipe2`（Linux）、探测后不关闭描述符（Linux）。有两个改法没有测试覆盖：超时之后取消迟到的订阅（要等满 10 秒）；musl 产物也去加载 `libc.so.6`（只有 musl 主机才测得到，下文是在 alpine 上手工验证的）。
 - 「局限」第 1 条和第 3 条各用模拟配额复现过：「最小复现」第 4 节的命令按文档原样执行过；「如何确认」一节的统计脚本在 Linux 容器里跑通。
 
@@ -330,7 +331,7 @@ sudo sysctl -w fs.inotify.max_user_instances=1024
 - linux-amd64 是在 arm64 机器上模拟运行的，不是真实的 x86 机器。
 - musl 只验证了探测本身：把探测的源码原样提取出来，在 alpine 镜像里用 Bun 1.4.5 运行。没有在 musl 环境里运行整个 agent，也没有验证 musl 版的发布二进制；工作目录假库那项检查也只做过 linux-arm64。
 - 编译后的二进制是本机用构建脚本编出来的 linux-arm64 版本，不是 CI 产出的发布件；linux-amd64 的二进制没有验证。
-- macOS 和 Windows 不走 inotify 后端，探测不会执行。只确认了 macOS 上 watcher 测试与修复前一致；Windows 没有运行过，那里错误说明的用例被跳过（Windows 的 Bun 不按 Linux 的编号解释 errno）。
+- macOS 和 Windows 不走 inotify 后端，探测不会执行。macOS 上 watcher 测试与修复前一致。Windows 上跑的是 Windows 11 x64（见上），没有在 Windows 10 上跑过；错误说明的用例只在 Linux 上断言具体的 errno 名字，另外两个拒绝订阅的用例按当前平台构造期望的消息，所以在 Windows 上也通过。
 - 「局限」第 2 条（libc 无法加载）只验证了错误和日志里的原因（用一个不存在的库名触发），没有在真实的 Linux 主机上遇到过这种情形。
 - 「局限」第 4 条里剩 3–4 个描述符的情况只在 glibc 上验证过。
 - 环境侧的 sysctl 命令是标准用法，没有在目标宿主机上执行过。
