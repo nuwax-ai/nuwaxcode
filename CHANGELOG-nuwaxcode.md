@@ -7,6 +7,7 @@
 ### 🐛 修复
 
 - **ACP 子智能体权限询问转发**：Task 派生的子会话（不在 ACP 会话注册表内）发出的 permission ask 此前被 `acp/permission.ts` 静默丢弃，导致子智能体无限等待、父会话 Task 卡死。现沿 `parentID` 链上溯，以已注册祖先会话身份转发 `session/request_permission`（上游 v1.18.20 已修 `opencode run` 模式同类问题，ACP 路径上游至今未修）；无法解析到任何已注册祖先的 ask 改为快速 `reject` 并输出 warn 日志，不再无限挂起。
+- **inotify 耗尽时 agent 启动不再卡死**：宿主机的 `fs.inotify.max_user_instances` 配额被占满时，工作目录是 git 仓库的 agent（`nuwaxcode acp`）此前在输出 `watcher backend ... backend=inotify` 之后主线程永久卡住，`session/new` / `session/load` 都不返回，最终被客户端超时杀掉。原因是 `@parcel/watcher` 的原生 `subscribe` 在 inotify 初始化失败时会无限等待自己的后台线程启动。现在 Linux 上订阅前会先探测 inotify 是否可用；不可用时跳过文件监听、输出一条写明上限名称的 ERROR 日志，然后正常启动（代价是分支切换后界面不会自动刷新，调大上限并重启 agent 后恢复）。详见 `docs/FILEWATCHER-INOTIFY-HANG-2026-12-01.md`。
 
 ### ✨ 新特性 / 改进
 

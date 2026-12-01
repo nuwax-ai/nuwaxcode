@@ -105,7 +105,7 @@
 | `README.zh.md` | 中文 README |
 | `docs/NUWAXCODE-CUSTOM-FEATURES.md` | 本文件 |
 | `docs/PERF-*.md` | 性能优化文档 |
-| `docs/FILEWATCHER-INOTIFY-HANG-2026-12-01.md` | 文件监听（inotify 配额耗尽）导致 agent 启动卡死的排查记录 |
+| `docs/FILEWATCHER-INOTIFY-HANG-2026-12-01.md` | 文件监听（inotify 配额耗尽）导致 agent 启动卡死的排查记录与修复 |
 | `packages/opencode/docs/model-acp-replay-retention.md` | ACP 模型回放保留文档（Batch 5 + 1.5c + 6：OPENCODE_MODEL 覆盖 / loaders / 信任选择 / provider 注册 + 回测） |
 
 ## 9. 环境变量支持
