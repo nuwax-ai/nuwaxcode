@@ -691,8 +691,22 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
       const configuredInstanceUrl =
         typeof providerConfig?.options?.instanceUrl === "string" && providerConfig.options.instanceUrl !== ""
           ? providerConfig.options.instanceUrl
-          : undefined
+          : typeof providerConfig?.options?.baseURL === "string" && providerConfig.options.baseURL !== ""
+            ? providerConfig.options.baseURL
+            : typeof providerConfig?.api === "string" && providerConfig.api !== ""
+              ? providerConfig.api
+              : undefined
       const instanceUrl = configuredInstanceUrl || (yield* dep.get("GITLAB_INSTANCE_URL")) || "https://gitlab.com"
+      const configuredAiGatewayUrl =
+        typeof providerConfig?.options?.aiGatewayUrl === "string" && providerConfig.options.aiGatewayUrl !== ""
+          ? providerConfig.options.aiGatewayUrl
+          : undefined
+      const envAiGatewayUrl = yield* dep.get("GITLAB_AI_GATEWAY_URL")
+      // Self-hosted / intranet GitLab must not silently default AI Gateway inference to cloud.gitlab.com.
+      const aiGatewayUrl =
+        configuredAiGatewayUrl ||
+        envAiGatewayUrl ||
+        (endpointOrigin(instanceUrl) !== "https://gitlab.com" ? instanceUrl : undefined)
 
       const auth = yield* dep.auth(input.id)
       const customEndpoint = isCustomEndpoint("gitlab", instanceUrl, auth)
@@ -723,6 +737,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         autoload: !!token,
         options: {
           instanceUrl,
+          ...(aiGatewayUrl ? { aiGatewayUrl } : {}),
           apiKey: token,
           aiGatewayHeaders,
           featureFlags,
@@ -1301,10 +1316,48 @@ function endpointOrigin(endpoint: string | undefined): string {
   }
 }
 
-function hasOnlyCustomModelEndpoints(providerID: string, cfgProvider?: ConfiguredProvider, stored?: Auth.Info): boolean {
-  const models = Object.values(cfgProvider?.models ?? {})
-  if (models.length === 0) return false
-  return models.every((model) => isCustomEndpoint(providerID, model.provider?.api, stored))
+function hasCustomModelEndpoint(providerID: string, cfgProvider?: ConfiguredProvider, stored?: Auth.Info): boolean {
+  return Object.values(cfgProvider?.models ?? {}).some((model) =>
+    isCustomEndpoint(providerID, model.provider?.api, stored),
+  )
+}
+
+function resolveModelBaseURL(
+  model: Model,
+  options: Record<string, unknown>,
+  varsLoaders: Record<string, CustomVarsLoader>,
+  envs: Record<string, string | undefined>,
+): string | undefined {
+  let url =
+    typeof options["baseURL"] === "string" && options["baseURL"] !== "" ? options["baseURL"] : model.api.url
+  if (!url) return undefined
+
+  const loader = varsLoaders[model.providerID]
+  if (loader) {
+    const vars = loader(options)
+    for (const [key, value] of Object.entries(vars)) {
+      url = url.replaceAll("${" + key + "}", value)
+    }
+  }
+
+  url = url.replace(/\$\{([^}]+)\}/g, (item, key) => {
+    const val = envs[String(key)]
+    return val ?? item
+  })
+  return url
+}
+
+function resolveModelEndpoint(
+  model: Model,
+  options: Record<string, unknown>,
+  varsLoaders: Record<string, CustomVarsLoader>,
+  envs: Record<string, string | undefined>,
+): string | undefined {
+  const baseURL = resolveModelBaseURL(model, options, varsLoaders, envs)
+  if (baseURL) return baseURL
+  if (typeof options["aiGatewayUrl"] === "string" && options["aiGatewayUrl"] !== "") return options["aiGatewayUrl"]
+  if (typeof options["instanceUrl"] === "string" && options["instanceUrl"] !== "") return options["instanceUrl"]
+  return envBaseURL(model.providerID, envs)
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Provider") {}
@@ -1539,7 +1592,7 @@ export const layer = Layer.effect(
           const cfgProvider = cfg.provider?.[providerID]
           if (isCustomEndpoint(providerID, providerConfiguredEndpoint(cfgProvider, providerID, envs), stored))
             return false
-          if (hasOnlyCustomModelEndpoints(providerID, cfgProvider, stored)) return false
+          if (hasCustomModelEndpoint(providerID, cfgProvider, stored)) return false
           return true
         }
 
@@ -1560,7 +1613,7 @@ export const layer = Layer.effect(
             const cfgProvider = cfg.provider?.[providerID]
             if (isCustomEndpoint(providerID, providerConfiguredEndpoint(cfgProvider, providerID, envs), pluginAuth))
               continue
-            if (hasOnlyCustomModelEndpoints(providerID, cfgProvider, pluginAuth)) continue
+            if (hasCustomModelEndpoint(providerID, cfgProvider, pluginAuth)) continue
           } else if (!allowRemoteDiscovery(providerID, pluginAuth)) {
             continue
           }
@@ -1877,26 +1930,7 @@ export const layer = Layer.effect(
           options["includeUsage"] = true
         }
 
-        const baseURL = iife(() => {
-          let url =
-            typeof options["baseURL"] === "string" && options["baseURL"] !== "" ? options["baseURL"] : model.api.url
-          if (!url) return
-
-          const loader = s.varsLoaders[model.providerID]
-          if (loader) {
-            const vars = loader(options)
-            for (const [key, value] of Object.entries(vars)) {
-              const field = "${" + key + "}"
-              url = url.replaceAll(field, value)
-            }
-          }
-
-          url = url.replace(/\$\{([^}]+)\}/g, (item, key) => {
-            const val = envs[String(key)]
-            return val ?? item
-          })
-          return url
-        })
+        const baseURL = resolveModelBaseURL(model, options, s.varsLoaders, envs)
 
         // Drop OAuth plugin fetch/dummy apiKey whenever the final resolved model endpoint (or SDK env baseURL) points at a custom gateway.
         const oauthPatch = s.oauthPluginPatches[model.providerID]
@@ -2094,7 +2128,7 @@ export const layer = Layer.effect(
         .map(([id]) => id)
 
       const modelOrigin = (m: Model) =>
-        endpointOrigin(providerEndpoint || m.api.url || officialOAuthOrigin(providerID))
+        endpointOrigin(resolveModelEndpoint(m, provider.options, s.varsLoaders, envs) || officialOAuthOrigin(providerID))
 
       const activeModel = activeModelID ? provider.models[activeModelID] : undefined
       // Never pick a small model on a different endpoint origin than the active model, or pick an
@@ -2113,10 +2147,14 @@ export const layer = Layer.effect(
           { model: undefined },
         )
         if (experimental.model) {
-          return {
+          const candidate: Model = {
             ...experimental.model,
             id: ModelV2.ID.make(experimental.model.id),
             providerID: ProviderV2.ID.make(experimental.model.providerID),
+          }
+          const requiredOrigin = restrictByActiveOrigin ? activeOrigin : providerEndpoint ? defaultOrigin : undefined
+          if (!requiredOrigin || modelOrigin(candidate) === requiredOrigin) {
+            return candidate
           }
         }
       }
@@ -2124,8 +2162,15 @@ export const layer = Layer.effect(
       let modelIDs = Object.keys(provider.models)
       if (restrictByActiveOrigin) {
         modelIDs = modelIDs.filter((id) => modelOrigin(provider.models[id]) === activeOrigin)
+      } else if (providerEndpoint) {
+        modelIDs = modelIDs.filter((id) => modelOrigin(provider.models[id]) === defaultOrigin)
       } else if (restrictToCustomEndpoints) {
-        modelIDs = customEndpointModelIDs.filter((id) => id in provider.models)
+        const official = officialOAuthOrigin(providerID)
+        modelIDs = customEndpointModelIDs.filter(
+          (id) =>
+            id in provider.models &&
+            (!official || isCustomEndpoint(providerID, resolveModelEndpoint(provider.models[id], provider.options, s.varsLoaders, envs))),
+        )
       }
 
       const defaultPriority = [
@@ -2189,8 +2234,10 @@ export const layer = Layer.effect(
         Effect.catch(() => Effect.succeed([] as { providerID: ProviderV2.ID; modelID: ModelV2.ID }[])),
       )
       const envs = yield* env.all()
-      const declared = Object.keys(cfg.provider ?? {})
-      const allowed = (provider: Info) => declared.length === 0 || declared.includes(provider.id)
+      const declared = Array.from(new Set([...Object.keys(cfg.provider ?? {}), ...(cfg.enabled_providers ?? [])]))
+      // Historical auth.json logins ("api"/"custom") must not become an implicit default when config is empty.
+      const allowed = (provider: Info) =>
+        declared.length > 0 ? declared.includes(provider.id) : provider.source === "config" || provider.source === "env"
       const customModelsFor = (providerID: ProviderV2.ID) => {
         const cfgProvider = cfg.provider?.[providerID]
         if (providerConfiguredEndpoint(cfgProvider, providerID, envs)) return undefined

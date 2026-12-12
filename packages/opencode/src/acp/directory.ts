@@ -158,7 +158,11 @@ export const loaderLayer = Layer.effect(
           )
           const configuredModel = cfg.model ? Provider.parseModel(cfg.model) : undefined
           const configuredProviders = Array.from(
-            new Set([...Object.keys(cfg.provider ?? {}), ...(configuredModel ? [configuredModel.providerID] : [])]),
+            new Set([
+              ...Object.keys(cfg.provider ?? {}),
+              ...(cfg.enabled_providers ?? []),
+              ...(configuredModel ? [configuredModel.providerID] : []),
+            ]),
           ).map((id) => ProviderV2.ID.make(id))
           const customEndpointModels = customEndpointModelsFromConfig(cfg.provider)
           return build({
@@ -173,7 +177,10 @@ export const loaderLayer = Layer.effect(
               })),
             defaultModeID: defaultAgent.name,
             commands: commands.toSorted((a, b) => a.name.localeCompare(b.name)),
-            ...(defaultModel._tag === "Some" ? { defaultModel: defaultModel.value } : {}),
+            defaultModel:
+              defaultModel._tag === "Some"
+                ? defaultModel.value
+                : { providerID: "unknown" as ProviderV2.ID, modelID: "unknown" as ModelV2.ID },
             ...(configuredModel ? { configuredModel } : {}),
             ...(configuredProviders.length ? { configuredProviders } : {}),
             ...(Object.keys(customEndpointModels).length ? { customEndpointModels } : {}),

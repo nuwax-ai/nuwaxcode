@@ -798,7 +798,9 @@ async function loadDirectorySnapshot(sdk: OpencodeClient, directory: string) {
     >
     const configuredModelRaw = configResponse?.data?.model
     const configuredModel = configuredModelRaw ? Provider.parseModel(configuredModelRaw) : undefined
-    const declared = Object.keys(configResponse?.data?.provider ?? {})
+    const declared = Array.from(
+      new Set([...Object.keys(configResponse?.data?.provider ?? {}), ...(configResponse?.data?.enabled_providers ?? [])]),
+    )
     const configuredProviders = Array.from(
       new Set([...declared, ...(configuredModel ? [configuredModel.providerID] : [])]),
     ).map((id) => ProviderV2.ID.make(id))
@@ -861,10 +863,10 @@ function defaultModelFromConfig(
   if (configured) return configured
 
   // Same rule as the server's Provider.defaultModel(): once config declares providers, only they are
-  // default candidates, so a login stored for another provider (e.g. OpenCode Zen) never takes over.
+  // default candidates; with empty config, only config/env providers qualify (never historical auth.json logins).
   const candidates = declared.length
     ? Object.values(providers).filter((provider) => declared.includes(provider.id))
-    : Object.values(providers)
+    : Object.values(providers).filter((provider) => provider.source === "config" || provider.source === "env")
 
   // First-session ACP startup must not scan historical sessions just to infer
   // a default. Configured model, then sorted best model keep the protocol
@@ -876,13 +878,16 @@ function defaultModelFromConfig(
     }),
   )[0]
   if (best) return { providerID: best.providerID, modelID: best.id }
-  // No declared provider has a model: leave the choice to the server, which reports why.
-  if (declared.length) return placeholderModel()
+  // No eligible provider has a model: leave the choice to the server, which reports why.
+  return placeholderModel()
 }
 
 function selectDefaultModel(snapshot: Directory.Snapshot) {
   if (snapshot.defaultModel) return snapshot.defaultModel
-  const model = snapshot.modelOptions[0]
+  const model = snapshot.modelOptions.find((item) => {
+    const p = snapshot.providers[item.providerID]
+    return p?.source === "config" || p?.source === "env"
+  })
   if (model) return { providerID: model.providerID, modelID: model.modelID }
   return placeholderModel()
 }
@@ -898,24 +903,69 @@ function sameModel(
   return Boolean(a && b && a.providerID === b.providerID && a.modelID === b.modelID)
 }
 
+function endpointOrigin(endpoint: string | undefined): string {
+  if (!endpoint) return ""
+  try {
+    return new URL(endpoint).origin
+  } catch {
+    return endpoint
+  }
+}
+
+function modelEndpointOrigin(snapshot: Directory.Snapshot, ref: Directory.DefaultModel): string | undefined {
+  const provider = snapshot.providers[ref.providerID]
+  const model = provider?.models[ref.modelID]
+  if (!provider || !model) return undefined
+  const baseURL =
+    typeof provider.options?.baseURL === "string" && provider.options.baseURL !== ""
+      ? provider.options.baseURL
+      : undefined
+  const url =
+    baseURL ||
+    model.api.url ||
+    (typeof provider.options?.aiGatewayUrl === "string" && provider.options.aiGatewayUrl !== ""
+      ? provider.options.aiGatewayUrl
+      : undefined) ||
+    (typeof provider.options?.instanceUrl === "string" && provider.options.instanceUrl !== ""
+      ? provider.options.instanceUrl
+      : undefined)
+  return endpointOrigin(url)
+}
+
 /**
- * 恢复历史会话（load/resume/fork）时解析模型引用：配置显式指定了 model、provider
- * 或单模型自定义端点时，旧会话里指向其他模型/提供方的引用回退当前默认模型，防止继续向公网发送请求。
+ * 恢复历史会话（load/resume/fork）时解析模型引用：仅允许沿用已授权提供方且与配置默认模型
+ * 同端点来源的模型，否则回退当前默认模型，防止历史会话向公网发送请求。
  */
 function resolveRestoredModel(
   ref: { providerID: ProviderV2.ID; modelID: ModelV2.ID } | undefined,
   snapshot: Directory.Snapshot,
 ) {
   if (!ref) return { model: selectDefaultModel(snapshot), fellBack: false }
-  if (snapshot.configuredModel && !sameModel(ref, snapshot.configuredModel)) {
-    return { model: selectDefaultModel(snapshot), fellBack: true }
-  }
-  if (snapshot.configuredProviders?.length && !snapshot.configuredProviders.includes(ref.providerID)) {
-    return { model: selectDefaultModel(snapshot), fellBack: true }
+  if (snapshot.configuredProviders?.length) {
+    if (!snapshot.configuredProviders.includes(ref.providerID)) {
+      return { model: selectDefaultModel(snapshot), fellBack: true }
+    }
+  } else {
+    const refProvider = snapshot.providers[ref.providerID]
+    if (!refProvider || (refProvider.source !== "config" && refProvider.source !== "env")) {
+      return { model: selectDefaultModel(snapshot), fellBack: true }
+    }
   }
   const restricted = snapshot.customEndpointModels?.[ref.providerID]
   if (restricted && !restricted.includes(ref.modelID)) {
     return { model: selectDefaultModel(snapshot), fellBack: true }
+  }
+  if (snapshot.configuredModel && !sameModel(ref, snapshot.configuredModel)) {
+    const refOrigin = modelEndpointOrigin(snapshot, ref)
+    const configuredOrigin = modelEndpointOrigin(snapshot, snapshot.configuredModel)
+    if (
+      ref.providerID !== snapshot.configuredModel.providerID ||
+      refOrigin === undefined ||
+      configuredOrigin === undefined ||
+      refOrigin !== configuredOrigin
+    ) {
+      return { model: selectDefaultModel(snapshot), fellBack: true }
+    }
   }
   const exists = snapshot.modelOptions.some((m) => m.providerID === ref.providerID && m.modelID === ref.modelID)
   if (exists) return { model: ref, fellBack: false }

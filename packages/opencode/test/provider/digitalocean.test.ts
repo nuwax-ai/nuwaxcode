@@ -83,7 +83,7 @@ it.instance(
         expect(models["router:other-router"]).toBeDefined()
       }),
     ),
-  { config: {} },
+  { config: { enabled_providers: ["digitalocean"] } },
 )
 
 it.instance(
@@ -103,7 +103,7 @@ it.instance(
         expect(models["router:stale-router"]).toBeDefined()
       }),
     ),
-  { config: {} },
+  { config: { enabled_providers: ["digitalocean"] } },
 )
 
 it.instance(

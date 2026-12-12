@@ -1702,6 +1702,294 @@ describe("ACP service sessions", () => {
     await Effect.runPromise(service.prompt({ sessionId: created.sessionId, prompt: [{ type: "text", text: "hi" }] }))
     expect(prompts[0]?.model).toEqual({ providerID: "opencode", modelID: "big-pickle" })
   })
+
+  it("empty config does not auto-select or resume historical auth.json-only providers", async () => {
+    const zenID = ProviderV2.ID.make("opencode")
+    const copilotID = ProviderV2.ID.make("github-copilot")
+    const zenModel = { ...provider.models[modelID]!, id: ModelV2.ID.make("big-pickle"), providerID: zenID }
+    const copilotModel = { ...provider.models[modelID]!, id: ModelV2.ID.make("gpt-5"), providerID: copilotID }
+    const creates: Array<{ model?: unknown }> = []
+    const prompts: Array<{ model?: unknown }> = []
+    const service = ACPService.make({
+      sdk: {
+        config: {
+          providers: () =>
+            Promise.resolve({
+              data: {
+                providers: [
+                  { ...provider, id: zenID, source: "api", name: "OpenCode Zen", models: { "big-pickle": zenModel } },
+                  {
+                    ...provider,
+                    id: copilotID,
+                    source: "custom",
+                    name: "GitHub Copilot",
+                    models: { "gpt-5": copilotModel },
+                  },
+                ],
+                default: {},
+              },
+            }),
+          get: () => Promise.resolve({ data: {} }),
+        },
+        app: {
+          agents: () => Promise.resolve({ data: [{ name: "build", mode: "primary", permission: [], options: {} }] }),
+          skills: () => Promise.resolve({ data: [] }),
+        },
+        command: {
+          list: () => Promise.resolve({ data: [] }),
+        },
+        session: {
+          create: (input: { model?: unknown }) => {
+            creates.push(input)
+            return Promise.resolve({ data: { id: "ses_empty_auth" } })
+          },
+          get: ({ sessionID }: { sessionID: string }) => Promise.resolve({ data: { id: sessionID } }),
+          list: () => Promise.resolve({ data: [] }),
+          messages: () =>
+            Promise.resolve({
+              data: [
+                {
+                  info: {
+                    role: "user",
+                    model: { providerID: "opencode", modelID: "big-pickle" },
+                    agent: "build",
+                  },
+                  parts: [],
+                },
+              ],
+            }),
+          prompt: (input: { model?: unknown }) => {
+            prompts.push(input)
+            return Promise.resolve({
+              data: {
+                info: assistantInfo({ input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }),
+                parts: [],
+              },
+            })
+          },
+        },
+        mcp: {
+          add: () => Promise.resolve({ data: {} }),
+        },
+      } as unknown as OpencodeClient,
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    const created = await Effect.runPromise(service.newSession({ cwd: "/workspace", mcpServers: [] }))
+    expect(select(created, "model")?.currentValue).toBe("unknown/unknown")
+    expect(creates[0]?.model).toBeUndefined()
+
+    await Effect.runPromise(service.prompt({ sessionId: created.sessionId, prompt: [{ type: "text", text: "hi" }] }))
+    expect(prompts[0]?.model).toBeUndefined()
+
+    const resumed = await Effect.runPromise(
+      service.resumeSession({ cwd: "/workspace", sessionId: "ses_old_zen", mcpServers: [] }),
+    )
+    expect(select(resumed, "model")?.currentValue).toBe("unknown/unknown")
+
+    await Effect.runPromise(service.prompt({ sessionId: "ses_old_zen", prompt: [{ type: "text", text: "hi" }] }))
+    expect(prompts[1]?.model).toBeUndefined()
+  })
+
+  it("resumeSession preserves switching between models on the same intranet gateway endpoint", async () => {
+    const openaiID = ProviderV2.ID.openai
+    const altModelID = ModelV2.ID.make("gpt-5.4")
+    const pinnedModelID = ModelV2.ID.make("gpt-5.5")
+    const prompts: Array<{ model?: { providerID: string; modelID: string } }> = []
+    const service = ACPService.make({
+      sdk: {
+        config: {
+          providers: () =>
+            Promise.resolve({
+              data: {
+                providers: [
+                  {
+                    ...provider,
+                    id: openaiID,
+                    name: "OpenAI",
+                    options: { baseURL: "http://127.0.0.1:18432/v1" },
+                    models: {
+                      "gpt-5.4": {
+                        ...provider.models[modelID]!,
+                        id: altModelID,
+                        providerID: openaiID,
+                        api: { id: altModelID, url: "", npm: "@ai-sdk/openai" },
+                      },
+                      "gpt-5.5": {
+                        ...provider.models[modelID]!,
+                        id: pinnedModelID,
+                        providerID: openaiID,
+                        api: { id: pinnedModelID, url: "", npm: "@ai-sdk/openai" },
+                      },
+                    },
+                  },
+                ],
+                default: {},
+              },
+            }),
+          get: () =>
+            Promise.resolve({
+              data: {
+                model: "openai/gpt-5.5",
+                provider: {
+                  openai: { options: { baseURL: "http://127.0.0.1:18432/v1" } },
+                },
+              },
+            }),
+        },
+        app: {
+          agents: () => Promise.resolve({ data: [{ name: "build", mode: "primary", permission: [], options: {} }] }),
+          skills: () => Promise.resolve({ data: [] }),
+        },
+        command: {
+          list: () => Promise.resolve({ data: [] }),
+        },
+        session: {
+          get: ({ sessionID }: { sessionID: string }) => Promise.resolve({ data: { id: sessionID } }),
+          list: () => Promise.resolve({ data: [] }),
+          messages: () =>
+            Promise.resolve({
+              data: [
+                {
+                  info: {
+                    role: "user",
+                    model: { providerID: "openai", modelID: "gpt-5.4" },
+                    agent: "build",
+                  },
+                  parts: [],
+                },
+              ],
+            }),
+          prompt: (input: { model?: { providerID: string; modelID: string } }) => {
+            prompts.push(input)
+            return Promise.resolve({
+              data: {
+                info: assistantInfo({ input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }),
+                parts: [],
+              },
+            })
+          },
+        },
+        mcp: {
+          add: () => Promise.resolve({ data: {} }),
+        },
+      } as unknown as OpencodeClient,
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    const resumed = await Effect.runPromise(
+      service.resumeSession({ cwd: "/workspace", sessionId: "ses_same_gateway", mcpServers: [] }),
+    )
+    expect(select(resumed, "model")?.currentValue).toBe("openai/gpt-5.4")
+
+    await Effect.runPromise(service.prompt({ sessionId: "ses_same_gateway", prompt: [{ type: "text", text: "hi" }] }))
+    expect(prompts[0]?.model).toEqual({ providerID: "openai", modelID: "gpt-5.4" })
+  })
+
+  it("resumeSession resets a model whose per-model api escapes the configured model's intranet endpoint", async () => {
+    const openaiID = ProviderV2.ID.openai
+    const publicModelID = ModelV2.ID.make("gpt-5.4")
+    const intranetModelID = ModelV2.ID.make("gpt-5.5")
+    const service = ACPService.make({
+      sdk: {
+        config: {
+          providers: () =>
+            Promise.resolve({
+              data: {
+                providers: [
+                  {
+                    ...provider,
+                    id: openaiID,
+                    name: "OpenAI",
+                    options: {},
+                    models: {
+                      "gpt-5.4": {
+                        ...provider.models[modelID]!,
+                        id: publicModelID,
+                        providerID: openaiID,
+                        api: { id: publicModelID, url: "https://api.openai.com/v1", npm: "@ai-sdk/openai" },
+                      },
+                      "gpt-5.5": {
+                        ...provider.models[modelID]!,
+                        id: intranetModelID,
+                        providerID: openaiID,
+                        api: { id: intranetModelID, url: "http://127.0.0.1:18432/v1", npm: "@ai-sdk/openai" },
+                      },
+                    },
+                  },
+                ],
+                default: {},
+              },
+            }),
+          get: () =>
+            Promise.resolve({
+              data: {
+                model: "openai/gpt-5.5",
+                provider: {
+                  openai: {
+                    api: "http://127.0.0.1:18432/v1",
+                    models: {
+                      "gpt-5.4": { provider: { api: "https://api.openai.com/v1" } },
+                    },
+                  },
+                },
+              },
+            }),
+        },
+        app: {
+          agents: () => Promise.resolve({ data: [{ name: "build", mode: "primary", permission: [], options: {} }] }),
+          skills: () => Promise.resolve({ data: [] }),
+        },
+        command: {
+          list: () => Promise.resolve({ data: [] }),
+        },
+        session: {
+          get: ({ sessionID }: { sessionID: string }) => Promise.resolve({ data: { id: sessionID } }),
+          list: () => Promise.resolve({ data: [] }),
+          messages: () =>
+            Promise.resolve({
+              data: [
+                {
+                  info: {
+                    role: "user",
+                    model: { providerID: "openai", modelID: "gpt-5.4" },
+                    agent: "build",
+                  },
+                  parts: [],
+                },
+              ],
+            }),
+        },
+        mcp: {
+          add: () => Promise.resolve({ data: {} }),
+        },
+      } as unknown as OpencodeClient,
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    const resumed = await Effect.runPromise(
+      service.resumeSession({ cwd: "/workspace", sessionId: "ses_escape_gateway", mcpServers: [] }),
+    )
+    expect(select(resumed, "model")?.currentValue).toBe("openai/gpt-5.5")
+  })
 })
 
 function assistantInfo(

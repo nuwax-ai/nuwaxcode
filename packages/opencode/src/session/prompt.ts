@@ -613,6 +613,18 @@ export const layer = Layer.effect(
     })
 
     const currentModel = Effect.fnUntraced(function* (sessionID: SessionID) {
+      const cfg = yield* config.get()
+      const declared = new Set<string>([
+        ...Object.keys(cfg.provider ?? {}),
+        ...(cfg.enabled_providers ?? []),
+        ...(cfg.model ? [Provider.parseModel(cfg.model).providerID] : []),
+      ])
+      const providers = yield* provider.list()
+      const allowedRef = (providerID: ProviderV2.ID) => {
+        if (declared.size > 0) return declared.has(providerID)
+        const info = providers[providerID]
+        return Boolean(info && (info.source === "config" || info.source === "env"))
+      }
       const current = yield* db
         .select({ model: SessionTable.model })
         .from(SessionTable)
@@ -620,16 +632,21 @@ export const layer = Layer.effect(
         .get()
         .pipe(Effect.orDie)
       if (current?.model) {
-        return {
-          providerID: ProviderV2.ID.make(current.model.providerID),
-          modelID: ModelV2.ID.make(current.model.id),
-          ...(current.model.variant && current.model.variant !== "default" ? { variant: current.model.variant } : {}),
+        const providerID = ProviderV2.ID.make(current.model.providerID)
+        if (allowedRef(providerID)) {
+          return {
+            providerID,
+            modelID: ModelV2.ID.make(current.model.id),
+            ...(current.model.variant && current.model.variant !== "default" ? { variant: current.model.variant } : {}),
+          }
         }
       }
       const match = yield* sessions
         .findMessage(sessionID, (m) => m.info.role === "user" && !!m.info.model)
         .pipe(Effect.orDie)
-      if (Option.isSome(match) && match.value.info.role === "user") return match.value.info.model
+      if (Option.isSome(match) && match.value.info.role === "user" && allowedRef(match.value.info.model.providerID)) {
+        return match.value.info.model
+      }
       return yield* provider.defaultModel().pipe(Effect.orDie)
     })
 

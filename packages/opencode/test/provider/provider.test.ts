@@ -431,6 +431,30 @@ it.instance(
 )
 
 it.instance(
+  "getSmallModel ignores a small model whose per-model provider.api escapes an intranet provider.api",
+  Effect.gen(function* () {
+    yield* set("OPENAI_API_KEY", "intranet-openai-key")
+    const withActive = yield* Provider.use.getSmallModel(ProviderV2.ID.openai, ModelV2.ID.make("gpt-5.4"))
+    const withoutActive = yield* Provider.use.getSmallModel(ProviderV2.ID.openai)
+    expect(withActive).toBeUndefined()
+    expect(withoutActive).toBeUndefined()
+  }),
+  {
+    config: {
+      model: "openai/gpt-5.4",
+      provider: {
+        openai: {
+          api: "http://127.0.0.1:18432/v1",
+          models: {
+            "gpt-5-nano": { provider: { api: "https://api.openai.com/v1" } },
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
   "gitlab configured with an intranet instanceUrl skips expired gitlab.com OAuth refresh",
   Effect.gen(function* () {
     const { requests } = yield* recordRequests
@@ -444,6 +468,7 @@ it.instance(
     expect(requests).toEqual([])
     expect(gitlab).toBeDefined()
     expect(gitlab.options.instanceUrl).toBe("http://127.0.0.1:18432")
+    expect(gitlab.options.aiGatewayUrl).toBe("http://127.0.0.1:18432")
     expect(gitlab.options.apiKey).toBe("intranet-gitlab-key")
   }),
   {
@@ -455,6 +480,91 @@ it.instance(
       },
     },
   },
+)
+
+it.instance(
+  "gitlab configured with an intranet instanceUrl routes AI Gateway proxy requests to instanceUrl instead of cloud.gitlab.com",
+  Effect.gen(function* () {
+    const urls: string[] = []
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+          urls.push(url)
+          if (url.includes("/direct_access")) {
+            return new Response(JSON.stringify({ token: "direct-access-token", headers: {} }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            })
+          }
+          return new Response(JSON.stringify({ error: { message: "stop" } }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          })
+        }) as typeof fetch),
+      ),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    yield* set("GITLAB_TOKEN", "intranet-gitlab-token")
+
+    const svc = yield* Provider.Service
+    const model = yield* svc.getModel(ProviderV2.ID.make("gitlab"), ModelV2.ID.make("duo-chat-haiku-4-5"))
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(urls.length).toBeGreaterThanOrEqual(2)
+    expect(urls.some((u) => u.includes("cloud.gitlab.com"))).toBe(false)
+    expect(urls.every((u) => u.startsWith("http://127.0.0.1:18432/"))).toBe(true)
+  }),
+  {
+    config: {
+      model: "gitlab/duo-chat-haiku-4-5",
+      provider: {
+        gitlab: {
+          options: { instanceUrl: "http://127.0.0.1:18432" },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "stored Copilot login does not query api.githubcopilot.com in mixed custom-endpoint model configs",
+  Effect.gen(function* () {
+    const { urls } = yield* recordFetch
+    yield* seedCopilotLogin
+
+    const providers = yield* list
+
+    expect(providers[ProviderV2.ID.make("github-copilot")]).toBeDefined()
+    expect(urls).toEqual([])
+  }),
+  {
+    config: {
+      model: "github-copilot/gpt-4.1",
+      provider: {
+        "github-copilot": {
+          models: {
+            "gpt-4.1": { provider: { api: "http://127.0.0.1:18432/v1" } },
+            "claude-haiku-4.5": { name: "Haiku" },
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "defaultModel does not auto-select historical auth.json logins when config is empty",
+  Effect.gen(function* () {
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      opencode: { type: "api", key: "zen-key" },
+      "github-copilot": { type: "oauth", refresh: "r", access: "a", expires: Date.now() + 3_600_000 },
+    })
+
+    const error = yield* Provider.use.defaultModel().pipe(Effect.flip)
+    expect(error).toBeInstanceOf(Provider.NoProvidersError)
+  }),
 )
 
 it.instance(
