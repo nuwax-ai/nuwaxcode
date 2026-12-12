@@ -816,6 +816,23 @@ const itCatalogWithPublicApis = providerWithCatalog((catalog) => ({
               : {}),
           },
         },
+        "gitlab-team-model-npm": {
+          ...catalog.gitlab,
+          id: "gitlab-team-model-npm",
+          name: "GitLab Team Model NPM",
+          npm: undefined,
+          api: "https://gitlab.com",
+          models: {
+            ...(catalog.gitlab.models["duo-chat-haiku-4-5"]
+              ? {
+                  "duo-chat-haiku-4-5": {
+                    ...catalog.gitlab.models["duo-chat-haiku-4-5"],
+                    provider: undefined,
+                  },
+                }
+              : {}),
+          },
+        },
       }
     : {}),
   ...(catalog.openai
@@ -894,6 +911,167 @@ itCatalogWithPublicApis.instance(
           options: {
             instanceUrl: "http://127.0.0.1:18432",
             apiKey: "intranet-gitlab-key",
+          },
+        },
+      },
+    },
+  },
+)
+
+itCatalogWithPublicApis.instance(
+  "model-level gitlab-ai-provider clears catalog api=https://gitlab.com when intranet instanceUrl is set",
+  Effect.gen(function* () {
+    const urls: string[] = []
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+          urls.push(url)
+          if (url.includes("/direct_access")) {
+            return new Response(JSON.stringify({ token: "direct-access-token", headers: {} }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            })
+          }
+          return new Response(JSON.stringify({ error: { message: "stop" } }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          })
+        }) as typeof fetch),
+      ),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+
+    const svc = yield* Provider.Service
+    const providers = yield* svc.list()
+    const model = yield* svc.getModel(
+      ProviderV2.ID.make("gitlab-team-model-npm"),
+      ModelV2.ID.make("duo-chat-haiku-4-5"),
+    )
+    expect(model.api.url).toBe("")
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(urls.length).toBeGreaterThanOrEqual(2)
+    expect(urls.some((u) => u.includes("gitlab.com") || u.includes("cloud.gitlab.com"))).toBe(false)
+    expect(urls.every((u) => u.startsWith("http://127.0.0.1:18432/"))).toBe(true)
+    expect(
+      Provider.modelEndpointOrigin(providers, {
+        providerID: "gitlab-team-model-npm",
+        modelID: "duo-chat-haiku-4-5",
+      }),
+    ).toBe("http://127.0.0.1:18432")
+  }),
+  {
+    config: {
+      model: "gitlab-team-model-npm/duo-chat-haiku-4-5",
+      provider: {
+        "gitlab-team-model-npm": {
+          options: {
+            instanceUrl: "http://127.0.0.1:18432",
+            apiKey: "intranet-gitlab-key",
+          },
+          models: {
+            "duo-chat-haiku-4-5": {
+              provider: { npm: "gitlab-ai-provider" },
+            },
+          },
+        },
+      },
+    },
+  },
+)
+
+itCatalogWithPublicApis.instance(
+  "gitlab-ai-provider with only provider.api preserves intranet api instead of clearing to gitlab.com",
+  Effect.gen(function* () {
+    yield* set("GITLAB_INSTANCE_URL", "https://gitlab.com")
+    yield* remove("GITLAB_AI_GATEWAY_URL")
+    const urls: string[] = []
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+          urls.push(url)
+          if (url.includes("/direct_access")) {
+            return new Response(JSON.stringify({ token: "direct-access-token", headers: {} }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            })
+          }
+          return new Response(JSON.stringify({ error: { message: "stop" } }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          })
+        }) as typeof fetch),
+      ),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+
+    const svc = yield* Provider.Service
+    const providers = yield* svc.list()
+    const model = yield* svc.getModel(
+      ProviderV2.ID.make("gitlab-team-model-npm"),
+      ModelV2.ID.make("duo-chat-haiku-4-5"),
+    )
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(urls.length).toBeGreaterThanOrEqual(2)
+    expect(urls.some((u) => u.includes("gitlab.com") || u.includes("cloud.gitlab.com"))).toBe(false)
+    expect(urls.every((u) => u.startsWith("http://127.0.0.1:18432/"))).toBe(true)
+    expect(
+      Provider.modelEndpointOrigin(providers, {
+        providerID: "gitlab-team-model-npm",
+        modelID: "duo-chat-haiku-4-5",
+      }),
+    ).toBe("http://127.0.0.1:18432")
+  }),
+  {
+    config: {
+      model: "gitlab-team-model-npm/duo-chat-haiku-4-5",
+      provider: {
+        "gitlab-team-model-npm": {
+          api: "http://127.0.0.1:18432",
+          options: {
+            apiKey: "intranet-gitlab-key",
+          },
+          models: {
+            "duo-chat-haiku-4-5": {
+              provider: { npm: "gitlab-ai-provider" },
+            },
+          },
+        },
+      },
+    },
+  },
+)
+
+itCatalogWithPublicApis.instance(
+  "model-level gitlab-ai-provider with GITLAB_INSTANCE_URL keeps env token over stale auth.json api key",
+  Effect.gen(function* () {
+    yield* set("GITLAB_INSTANCE_URL", "http://127.0.0.1:18432")
+    yield* set("GITLAB_TOKEN", "intranet-env-gitlab-token")
+    yield* remove("GITLAB_AI_GATEWAY_URL")
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      "gitlab-team-model-npm": { type: "api", key: "old-public-gitlab-token" },
+    })
+
+    const svc = yield* Provider.Service
+    const providers = yield* svc.list()
+    const team = providers[ProviderV2.ID.make("gitlab-team-model-npm")]
+    expect(team).toBeDefined()
+    expect(team?.key).toBe("intranet-env-gitlab-token")
+  }),
+  {
+    config: {
+      model: "gitlab-team-model-npm/duo-chat-haiku-4-5",
+      provider: {
+        "gitlab-team-model-npm": {
+          models: {
+            "duo-chat-haiku-4-5": {
+              provider: { npm: "gitlab-ai-provider" },
+            },
           },
         },
       },

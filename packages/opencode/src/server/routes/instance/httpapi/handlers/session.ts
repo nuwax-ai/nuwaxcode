@@ -4,6 +4,7 @@ import { providerUnavailable } from "@/cli/error"
 import { SessionV1 } from "@opencode-ai/core/v1/session"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { Command } from "@/command"
+import { MCP } from "@/mcp"
 import { Permission } from "@/permission"
 import { SessionShare } from "@/share/session"
 import { Session } from "@/session/session"
@@ -59,6 +60,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     const todoSvc = yield* Todo.Service
     const summary = yield* SessionSummary.Service
     const events = yield* EventV2Bridge.Service
+    const mcp = yield* MCP.Service
     const scope = yield* Scope.Scope
 
     const list = Effect.fn("SessionHttpApi.list")(function* (ctx: { query: typeof ListQuery.Type }) {
@@ -229,6 +231,12 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     })
 
     const abort = Effect.fn("SessionHttpApi.abort")(function* (ctx: { params: { sessionID: SessionID } }) {
+      const req = yield* HttpServerRequest.HttpServerRequest
+      const closeSeqRaw = req.headers["x-opencode-mcp-close-seq"]
+      const closeSeq = closeSeqRaw !== undefined ? Number(closeSeqRaw) : NaN
+      if (Number.isSafeInteger(closeSeq) && closeSeq >= 0) {
+        yield* mcp.invalidateSession(ctx.params.sessionID, closeSeq)
+      }
       yield* promptSvc.cancel(ctx.params.sessionID)
       return true
     })

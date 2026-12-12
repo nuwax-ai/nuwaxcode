@@ -136,8 +136,8 @@ interface State {
 }
 
 export type AddVersion = {
-  readonly clientId: string
   readonly seq: number
+  readonly sessionId?: string
 }
 
 export interface Interface {
@@ -151,6 +151,7 @@ export interface Interface {
     mcp: ConfigMCPV1.Info,
     version?: AddVersion,
   ) => Effect.Effect<{ status: Record<string, Status> | Status }>
+  readonly invalidateSession: (sessionId: string, closeSeq: number) => Effect.Effect<void>
   readonly connect: (name: string) => Effect.Effect<void, NotFoundError>
   readonly disconnect: (name: string) => Effect.Effect<void, NotFoundError>
   readonly getPrompt: (
@@ -184,7 +185,8 @@ export const layer = Layer.effect(
     const auth = yield* McpAuth.Service
     const events = yield* EventV2Bridge.Service
     const mcpLocks = KeyedMutex.makeUnsafe<string>()
-    const addVersions = new Map<string, Map<string, number>>()
+    const addVersions = new Map<string, number>()
+    const closedSessionSeqs = new Map<string, number>()
 
     type Transport = StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport
 
@@ -570,33 +572,63 @@ export const layer = Layer.effect(
       return yield* storeClient(s, name, result.mcpClient, result.defs!, mcp.timeout)
     })
 
+    const isStaleVersion = (
+      key: string,
+      sessionKey: string | undefined,
+      version: AddVersion,
+      rejectEqual: boolean,
+    ) => {
+      const latestSeq = addVersions.get(key)
+      if (latestSeq !== undefined && (rejectEqual ? version.seq <= latestSeq : version.seq < latestSeq)) return true
+      if (sessionKey) {
+        const closedSeq = closedSessionSeqs.get(sessionKey)
+        if (closedSeq !== undefined && version.seq <= closedSeq) return true
+      }
+      return false
+    }
+
+    const invalidateSession = Effect.fn("MCP.invalidateSession")(function* (sessionId: string, closeSeq: number) {
+      const directory = yield* InstanceState.directory
+      const sessionKey = `${directory}\u0000${sessionId}`
+      const current = closedSessionSeqs.get(sessionKey)
+      if (current === undefined || closeSeq > current) {
+        closedSessionSeqs.set(sessionKey, closeSeq)
+      }
+    })
+
     const add = Effect.fn("MCP.add")(function* (name: string, mcp: ConfigMCPV1.Info, version?: AddVersion) {
       const directory = yield* InstanceState.directory
       const key = `${directory}\u0000${name}`
+      const sessionKey = version?.sessionId ? `${directory}\u0000${version.sessionId}` : undefined
       if (version) {
-        let clientVersions = addVersions.get(key)
-        const currentSeq = clientVersions?.get(version.clientId)
-        if (currentSeq !== undefined && version.seq < currentSeq) {
+        if (isStaleVersion(key, sessionKey, version, true)) {
           const s = yield* InstanceState.get(state)
           return { status: s.status }
         }
-        if (!clientVersions) {
-          clientVersions = new Map()
-          addVersions.set(key, clientVersions)
-        }
-        clientVersions.set(version.clientId, version.seq)
+        addVersions.set(key, version.seq)
+      } else if (addVersions.has(key)) {
+        addVersions.set(key, addVersions.get(key)! + 1)
       }
       return yield* mcpLocks.withLock(key)(
         Effect.gen(function* () {
           const s = yield* InstanceState.get(state)
-          if (version) {
-            const latestSeq = addVersions.get(key)?.get(version.clientId)
-            if (latestSeq !== undefined && version.seq < latestSeq) {
-              return { status: s.status }
-            }
+          if (version && isStaleVersion(key, sessionKey, version, false)) {
+            return { status: s.status }
           }
+          const prevConfig = s.config[name]
           s.config[name] = mcp
           yield* createAndStore(name, mcp)
+          if (version && sessionKey && (closedSessionSeqs.get(sessionKey) ?? -1) >= version.seq) {
+            yield* closeClient(s, name)
+            delete s.clients[name]
+            if (prevConfig !== undefined) {
+              s.config[name] = prevConfig
+              s.status[name] = { status: "disabled" }
+            } else {
+              delete s.config[name]
+              delete s.status[name]
+            }
+          }
           return { status: s.status }
         }),
       )
@@ -927,6 +959,7 @@ export const layer = Layer.effect(
       prompts,
       resources,
       add,
+      invalidateSession,
       connect,
       disconnect,
       getPrompt,

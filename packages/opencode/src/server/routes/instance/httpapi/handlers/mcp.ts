@@ -16,13 +16,12 @@ export const mcpHandlers = HttpApiBuilder.group(InstanceHttpApi, "mcp", (handler
 
     const add = Effect.fn("McpHttpApi.add")(function* (ctx: { payload: typeof AddPayload.Type }) {
       const req = yield* HttpServerRequest.HttpServerRequest
-      const clientId = req.headers["x-opencode-mcp-client"]
       const seqRaw = req.headers["x-opencode-mcp-seq"]
       const seq = seqRaw !== undefined ? Number(seqRaw) : NaN
+      const sessionRaw = req.headers["x-opencode-mcp-session"]
+      const sessionId = typeof sessionRaw === "string" && sessionRaw !== "" ? sessionRaw : undefined
       const version =
-        typeof clientId === "string" && clientId !== "" && Number.isSafeInteger(seq) && seq >= 0
-          ? { clientId, seq }
-          : undefined
+        Number.isSafeInteger(seq) && seq >= 0 ? { seq, ...(sessionId ? { sessionId } : {}) } : undefined
       const result = (yield* mcp.add(ctx.payload.name, ctx.payload.config, version)).status
       return yield* Schema.decodeUnknownEffect(StatusMap)(
         "status" in result ? { [ctx.payload.name]: result } : result,

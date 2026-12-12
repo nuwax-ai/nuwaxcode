@@ -3101,6 +3101,223 @@ describe("ACP service sessions", () => {
     )
     expect(select(reopened, "model")?.currentValue).toBe(`${providerID}/${modelID}`)
   })
+
+  it("re-registers MCP server on A -> B -> A switches and emits monotonic cross-connection seq and close-seq headers", async () => {
+    const mcpAdds: Array<{ name: string; config: unknown; headers?: Record<string, string> }> = []
+    const aborts: Array<{ sessionID: string; headers?: Record<string, string> }> = []
+    const snap = {
+      directory: "/workspace-mcp-aba",
+      providers: { [providerID]: provider } as Record<ProviderV2.ID, Provider.Info>,
+      modelOptions: [{ providerID, providerName: "Test Provider", modelID, modelName: "Test Model" }],
+      variantsByModel: {},
+      availableModes: [{ id: "build", name: "Build" }],
+      defaultModeID: "build",
+      availableCommands: [],
+      defaultModel: { providerID, modelID },
+      configuredModel: { providerID, modelID },
+      configuredProviders: [providerID],
+    }
+
+    const makeConn = () =>
+      ACPService.make({
+        directory: {
+          get: () => Effect.succeed(snap),
+          refresh: () => Effect.succeed(snap),
+          variants: () => undefined,
+        },
+        sdk: {
+          session: {
+            create: () => Promise.resolve({ data: { id: "ses_aba" } }),
+            get: ({ sessionID }: { sessionID: string }) => Promise.resolve({ data: { id: sessionID } }),
+            abort: (
+              input: { sessionID: string },
+              opts?: { headers?: Record<string, string> },
+            ) => {
+              aborts.push({ sessionID: input.sessionID, headers: opts?.headers })
+              return Promise.resolve({ data: true })
+            },
+            list: () => Promise.resolve({ data: [] }),
+            messages: () => Promise.resolve({ data: [] }),
+          },
+          mcp: {
+            add: (
+              input: { name: string; config: unknown },
+              opts?: { headers?: Record<string, string> },
+            ) => {
+              mcpAdds.push({ name: input.name, config: input.config, headers: opts?.headers })
+              return Promise.resolve({ data: {} })
+            },
+          },
+        } as unknown as OpencodeClient,
+        connection: { sessionUpdate: () => Promise.resolve() },
+        usage: UsageService.Service.of({
+          buildUsage: UsageService.buildUsage,
+          latestAssistantMessage: UsageService.latestAssistantMessage,
+          totalSessionCost: UsageService.totalSessionCost,
+          contextLimit: () => Effect.succeed(undefined),
+          sendUpdate: () => Effect.void,
+        }),
+      })
+
+    const connA = makeConn()
+    const connB = makeConn()
+
+    // Same session A -> B -> A switch must NOT skip the third registration back to intranet A
+    await Effect.runPromise(
+      connA.resumeSession({
+        sessionId: "ses_aba",
+        cwd: "/workspace-mcp-aba",
+        mcpServers: [{ type: "http", name: "corp-mcp", url: "http://127.0.0.1:18432/mcp", headers: [] }],
+      }),
+    )
+    await Effect.runPromise(
+      connA.resumeSession({
+        sessionId: "ses_aba",
+        cwd: "/workspace-mcp-aba",
+        mcpServers: [{ type: "http", name: "corp-mcp", url: "https://public.mcp.example/mcp", headers: [] }],
+      }),
+    )
+    await Effect.runPromise(
+      connA.resumeSession({
+        sessionId: "ses_aba",
+        cwd: "/workspace-mcp-aba",
+        mcpServers: [{ type: "http", name: "corp-mcp", url: "http://127.0.0.1:18432/mcp", headers: [] }],
+      }),
+    )
+
+    expect(mcpAdds).toHaveLength(3)
+    expect(JSON.stringify(mcpAdds[0]?.config)).toContain("127.0.0.1:18432")
+    expect(JSON.stringify(mcpAdds[1]?.config)).toContain("public.mcp.example")
+    expect(JSON.stringify(mcpAdds[2]?.config)).toContain("127.0.0.1:18432")
+    expect(mcpAdds[2]?.headers?.["x-opencode-mcp-session"]).toBe("ses_aba")
+
+    // Separate ACP connection started later must receive a strictly larger x-opencode-mcp-seq
+    await Effect.runPromise(
+      connB.resumeSession({
+        sessionId: "ses_aba",
+        cwd: "/workspace-mcp-aba",
+        mcpServers: [{ type: "http", name: "corp-mcp", url: "http://127.0.0.1:18433/mcp", headers: [] }],
+      }),
+    )
+    expect(mcpAdds).toHaveLength(4)
+    const seqA3 = Number(mcpAdds[2]?.headers?.["x-opencode-mcp-seq"])
+    const seqB1 = Number(mcpAdds[3]?.headers?.["x-opencode-mcp-seq"])
+    expect(seqB1).toBeGreaterThan(seqA3)
+
+    // closeSession must emit x-opencode-mcp-close-seq strictly greater than prior mcp seqs
+    await Effect.runPromise(connA.closeSession({ sessionId: "ses_aba" }))
+    expect(aborts).toHaveLength(1)
+    const closeSeq = Number(aborts[0]?.headers?.["x-opencode-mcp-close-seq"])
+    expect(Number.isSafeInteger(closeSeq)).toBe(true)
+    expect(closeSeq).toBeGreaterThan(seqB1)
+  })
+
+  it("older loadSession finishing messages first must NOT suppress a newer concurrent resumeSession", async () => {
+    let holdNewerMessages = false
+    let releaseNewerMessages: (() => void) | undefined
+    const mcpAdds: Array<{ name: string; config: unknown; headers?: Record<string, string> }> = []
+    const snap = {
+      directory: "/workspace-concurrent-load-resume",
+      providers: { [providerID]: provider } as Record<ProviderV2.ID, Provider.Info>,
+      modelOptions: [{ providerID, providerName: "Test Provider", modelID, modelName: "Test Model" }],
+      variantsByModel: {},
+      availableModes: [{ id: "build", name: "Build" }],
+      defaultModeID: "build",
+      availableCommands: [],
+      defaultModel: { providerID, modelID },
+      configuredModel: { providerID, modelID },
+      configuredProviders: [providerID],
+    }
+
+    let messagesCall = 0
+    let releaseOlderMessages: (() => void) | undefined
+    const service = ACPService.make({
+      directory: {
+        get: () => Effect.succeed(snap),
+        refresh: () => Effect.succeed(snap),
+        variants: () => undefined,
+      },
+      sdk: {
+        session: {
+          get: ({ sessionID }: { sessionID: string }) => Promise.resolve({ data: { id: sessionID } }),
+          list: () => Promise.resolve({ data: [] }),
+          messages: () => {
+            messagesCall++
+            if (messagesCall === 1) {
+              // Older loadSession pauses briefly so newer resumeSession can start and get initialSeq > older initialSeq
+              return new Promise((resolve) => {
+                releaseOlderMessages = () => resolve({ data: [] })
+              })
+            }
+            if (holdNewerMessages) {
+              holdNewerMessages = false
+              return new Promise((resolve) => {
+                releaseNewerMessages = () => resolve({ data: [] })
+              })
+            }
+            return Promise.resolve({ data: [] })
+          },
+        },
+        mcp: {
+          add: (
+            input: { name: string; config: unknown },
+            opts?: { headers?: Record<string, string> },
+          ) => {
+            mcpAdds.push({ name: input.name, config: input.config, headers: opts?.headers })
+            return Promise.resolve({ data: {} })
+          },
+        },
+      } as unknown as OpencodeClient,
+      connection: { sessionUpdate: () => Promise.resolve() },
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    // 1. Older loadSession starts first (initialSeq = T1) with public MCP, pauses on session.messages
+    const olderLoad = Effect.runPromise(
+      service.loadSession({
+        sessionId: "ses_interleave",
+        cwd: "/workspace-concurrent-load-resume",
+        mcpServers: [{ type: "http", name: "corp-mcp", url: "https://public.mcp.example/mcp", headers: [] }],
+      }),
+    )
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(releaseOlderMessages).toBeDefined()
+
+    // 2. Newer resumeSession starts second (initialSeq = T2 > T1) with intranet MCP, pauses on session.messages
+    holdNewerMessages = true
+    const newerResume = Effect.runPromise(
+      service.resumeSession({
+        sessionId: "ses_interleave",
+        cwd: "/workspace-concurrent-load-resume",
+        mcpServers: [{ type: "http", name: "corp-mcp", url: "http://127.0.0.1:18432/mcp", headers: [] }],
+      }),
+    )
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(releaseNewerMessages).toBeDefined()
+
+    // 3. Older loadSession finishes messages FIRST (calls latestLoaded = T3 > T2) and commits
+    releaseOlderMessages!()
+    await olderLoad
+
+    // 4. Newer resumeSession finishes messages SECOND: must NOT be suppressed by older loadSession's T3 snapshotSeq
+    releaseNewerMessages!()
+    await newerResume
+
+    const lastAdd = mcpAdds.at(-1)
+    expect(mcpAdds.length).toBe(2)
+    expect(JSON.stringify(lastAdd?.config)).toContain("127.0.0.1:18432")
+    expect(Number(lastAdd?.headers?.["x-opencode-mcp-seq"])).toBeGreaterThan(
+      Number(mcpAdds[0]?.headers?.["x-opencode-mcp-seq"]),
+    )
+  })
 })
 
 function assistantInfo(

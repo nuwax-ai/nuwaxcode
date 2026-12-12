@@ -72,6 +72,15 @@ export type Interface = {
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/ACP/Service") {}
 
+// Microsecond wall-clock anchored monotonic sequence shared across ACP connections and restarts
+// so the server can globally order concurrent POST /mcp and session/close requests.
+let lastMcpSeq = 0
+function nextMcpSeq() {
+  const nowMicros = Math.floor((performance.timeOrigin + performance.now()) * 1000)
+  lastMcpSeq = Math.max(lastMcpSeq + 1, nowMicros)
+  return lastMcpSeq
+}
+
 export function make(input: {
   sdk: OpencodeClient
   connection?: ServiceConnection
@@ -82,12 +91,10 @@ export function make(input: {
 }): Interface {
   const session = input.session ?? makeSessionService()
   const directoryService = input.directory ?? makeDirectoryService(input.sdk)
-  const registeredMcp = new Map<string, Set<string>>()
-  const sessionSnapshots = new Map<string, { snapshot: Directory.Snapshot; seq: number }>()
+  const sessionSnapshots = new Map<string, { snapshot: Directory.Snapshot; snapshotSeq: number; opSeq: number }>()
   const inFlightSessionOps = new Map<string, Set<{ closed: boolean }>>()
   const sessionLocks = KeyedMutex.makeUnsafe<string>()
   const mcpClientId = crypto.randomUUID()
-  let snapshotLoadSeq = 0
 
   const trackInFlightSessionOp = (sessionId: string) => {
     const token = { closed: false }
@@ -104,8 +111,8 @@ export function make(input: {
     return { token, release }
   }
 
-  const isStaleSessionAction = (sessionId: string, seq: number, token?: { closed: boolean }) =>
-    Boolean(token?.closed) || (sessionSnapshots.get(sessionId)?.seq ?? 0) > seq
+  const isStaleSessionAction = (sessionId: string, opSeq: number, token?: { closed: boolean }) =>
+    Boolean(token?.closed) || (sessionSnapshots.get(sessionId)?.opSeq ?? 0) > opSeq
   const invalidateDirectory = (directory?: string) => {
     const effect = directoryService.invalidate?.(directory)
     if (effect) Effect.runSync(effect)
@@ -199,27 +206,39 @@ export function make(input: {
   })
 
   const loadDirectorySnapshot = Effect.fn("ACP.loadDirectorySnapshot")(function* (cwd: string) {
-    const seq = ++snapshotLoadSeq
+    const seq = nextMcpSeq()
     const snapshot = yield* directorySnapshot(cwd)
     return { snapshot, seq }
   })
 
   const loadRefreshedDirectorySnapshot = Effect.fn("ACP.loadRefreshedDirectorySnapshot")(function* (cwd: string) {
-    const seq = ++snapshotLoadSeq
+    const seq = nextMcpSeq()
     const snapshot = yield* refreshDirectorySnapshot(cwd)
     return { snapshot, seq }
   })
 
-  const recordSessionSnapshot = (sessionId: string, loaded: { snapshot: Directory.Snapshot; seq: number }) => {
+  const recordSessionSnapshot = (
+    sessionId: string,
+    loaded: { snapshot: Directory.Snapshot; seq: number },
+    opSeq = loaded.seq,
+  ) => {
     const current = sessionSnapshots.get(sessionId)
-    if (!current || loaded.seq >= current.seq) {
-      sessionSnapshots.set(sessionId, loaded)
+    if (!current) {
+      sessionSnapshots.set(sessionId, { snapshot: loaded.snapshot, snapshotSeq: loaded.seq, opSeq })
+      return
+    }
+    const nextOpSeq = Math.max(current.opSeq, opSeq)
+    if (loaded.seq >= current.snapshotSeq) {
+      sessionSnapshots.set(sessionId, { snapshot: loaded.snapshot, snapshotSeq: loaded.seq, opSeq: nextOpSeq })
+    } else if (nextOpSeq !== current.opSeq) {
+      sessionSnapshots.set(sessionId, { ...current, opSeq: nextOpSeq })
     }
   }
 
   const reconcileSessionSnapshotLocked = Effect.fn("ACP.reconcileSessionSnapshot")(function* (
     sessionId: string,
     loaded: { snapshot: Directory.Snapshot; seq: number },
+    opSeq = loaded.seq,
   ) {
     // Re-read fresh session state inside the per-session mutex so concurrent
     // config updates/reconciliations never leave another caller using a stale model.
@@ -227,10 +246,11 @@ export function make(input: {
     const previous = sessionSnapshots.get(sessionId)
     if (previous) {
       if (previous.snapshot === loaded.snapshot) {
-        if (loaded.seq > previous.seq) sessionSnapshots.set(sessionId, loaded)
+        recordSessionSnapshot(sessionId, loaded, opSeq)
         return { state, snapshot: previous.snapshot }
       }
-      if (loaded.seq < previous.seq) {
+      if (loaded.seq < previous.snapshotSeq) {
+        recordSessionSnapshot(sessionId, { snapshot: previous.snapshot, seq: previous.snapshotSeq }, opSeq)
         return { state, snapshot: previous.snapshot }
       }
     }
@@ -247,7 +267,7 @@ export function make(input: {
           .pipe(Effect.andThen(session.setModel(state.id, model)))
       }
     }
-    sessionSnapshots.set(sessionId, loaded)
+    recordSessionSnapshot(sessionId, loaded, opSeq)
     return { state: nextState, snapshot }
   })
 
@@ -295,7 +315,6 @@ export function make(input: {
     yield* Effect.gen(function* () {
       yield* registerMcpServers(
         input.sdk,
-        registeredMcp,
         params.cwd,
         state.id,
         params.mcpServers,
@@ -337,17 +356,21 @@ export function make(input: {
         const existing = yield* session.tryGet(params.sessionId)
         // A late load/resume that started before a newer update/reconciliation must never
         // overwrite the already-converged session back to an older historical model or MCP set.
-        if (existing && previous && params.initialSeq < previous.seq) {
-          const reconciled = yield* reconcileSessionSnapshotLocked(params.sessionId, params.latestLoaded)
+        if (existing && previous && params.initialSeq < previous.opSeq) {
+          const reconciled = yield* reconcileSessionSnapshotLocked(
+            params.sessionId,
+            params.latestLoaded,
+            previous.opSeq,
+          )
           return {
             ...reconciled,
             superseded: true,
-            seq: sessionSnapshots.get(params.sessionId)?.seq ?? previous.seq,
+            seq: sessionSnapshots.get(params.sessionId)?.opSeq ?? previous.opSeq,
           }
         }
         const activeLoaded =
-          previous && params.latestLoaded.seq < previous.seq && previous.snapshot !== params.latestLoaded.snapshot
-            ? previous
+          previous && params.latestLoaded.seq < previous.snapshotSeq && previous.snapshot !== params.latestLoaded.snapshot
+            ? { snapshot: previous.snapshot, seq: previous.snapshotSeq }
             : params.latestLoaded
         const activeSnapshot = activeLoaded.snapshot
         // 切模型重建进程后 session 旧模型引用可能已不在新进程注册表中——回退当前默认
@@ -364,8 +387,8 @@ export function make(input: {
             params.restored.modeId ??
             (activeSnapshot.availableModes.length > 0 ? activeSnapshot.defaultModeID : undefined),
         })
-        recordSessionSnapshot(state.id, activeLoaded)
-        return { state, snapshot: activeSnapshot, superseded: false, seq: activeLoaded.seq }
+        recordSessionSnapshot(state.id, activeLoaded, params.initialSeq)
+        return { state, snapshot: activeSnapshot, superseded: false, seq: params.initialSeq }
       }),
     )
   })
@@ -397,7 +420,6 @@ export function make(input: {
       if (!superseded) {
         yield* registerMcpServers(
           input.sdk,
-          registeredMcp,
           params.cwd,
           state.id,
           params.mcpServers,
@@ -495,7 +517,6 @@ export function make(input: {
       if (!superseded) {
         yield* registerMcpServers(
           input.sdk,
-          registeredMcp,
           params.cwd,
           state.id,
           params.mcpServers ?? [],
@@ -516,9 +537,19 @@ export function make(input: {
     }).pipe(Effect.ensuring(Effect.sync(release)))
   })
 
-  const abortBackingSession = Effect.fn("ACP.abortBackingSession")(function* (current: ACPSession.Info) {
+  const abortBackingSession = Effect.fn("ACP.abortBackingSession")(function* (
+    current: ACPSession.Info,
+    closeSeq?: number,
+  ) {
     yield* request(
-      () => input.sdk.session.abort({ directory: current.cwd, sessionID: current.id }, { throwOnError: true }),
+      () =>
+        input.sdk.session.abort(
+          { directory: current.cwd, sessionID: current.id },
+          {
+            throwOnError: true,
+            ...(closeSeq !== undefined ? { headers: { "x-opencode-mcp-close-seq": String(closeSeq) } } : {}),
+          },
+        ),
       "session",
     ).pipe(
       Effect.catch((error) =>
@@ -528,21 +559,21 @@ export function make(input: {
   })
 
   const closeSession = Effect.fn("ACP.closeSession")(function* (params: CloseSessionRequest) {
-    const removed = yield* sessionLocks.withLock(params.sessionId)(
+    const { removed, closeSeq } = yield* sessionLocks.withLock(params.sessionId)(
       Effect.gen(function* () {
+        const closeSeq = nextMcpSeq()
         const activeOps = inFlightSessionOps.get(params.sessionId)
         if (activeOps) {
           for (const op of activeOps) op.closed = true
         }
         const state = yield* session.remove(params.sessionId)
-        registeredMcp.delete(params.sessionId)
         sessionSnapshots.delete(params.sessionId)
-        return state
+        return { removed: state, closeSeq }
       }),
     )
     if (!removed) return {}
 
-    yield* abortBackingSession(removed)
+    yield* abortBackingSession(removed, closeSeq)
     return {}
   })
 
@@ -589,7 +620,6 @@ export function make(input: {
       if (!superseded) {
         yield* registerMcpServers(
           input.sdk,
-          registeredMcp,
           params.cwd,
           state.id,
           params.mcpServers ?? [],
@@ -626,14 +656,16 @@ export function make(input: {
         Effect.gen(function* () {
           const previous = sessionSnapshots.get(params.sessionId)
           const activeLoaded =
-            previous && loaded.seq < previous.seq && previous.snapshot !== loaded.snapshot ? previous : loaded
+            previous && loaded.seq < previous.snapshotSeq && previous.snapshot !== loaded.snapshot
+              ? { snapshot: previous.snapshot, seq: previous.snapshotSeq }
+              : loaded
           const snapshot = activeLoaded.snapshot
           const selected = yield* parseSelectedModel(snapshot, params.value as string)
           const variant = selected.variant ?? selectVariant(snapshot, selected.model)
           const state = yield* session
             .setVariant(params.sessionId, Directory.variants(snapshot, selected.model) ? variant : undefined)
             .pipe(Effect.andThen(session.setModel(params.sessionId, selected.model)))
-          recordSessionSnapshot(params.sessionId, activeLoaded)
+          recordSessionSnapshot(params.sessionId, activeLoaded, loaded.seq)
           return {
             configOptions: configOptions(snapshot, {
               model: state.model ?? selected.model,
@@ -713,7 +745,9 @@ export function make(input: {
       Effect.gen(function* () {
         const previous = sessionSnapshots.get(params.sessionId)
         const activeLoaded =
-          previous && loaded.seq < previous.seq && previous.snapshot !== loaded.snapshot ? previous : loaded
+          previous && loaded.seq < previous.snapshotSeq && previous.snapshot !== loaded.snapshot
+            ? { snapshot: previous.snapshot, seq: previous.snapshotSeq }
+            : loaded
         const snapshot = activeLoaded.snapshot
         const selected = yield* parseSelectedModel(snapshot, params.modelId)
         yield* session
@@ -724,7 +758,7 @@ export function make(input: {
               : undefined,
           )
           .pipe(Effect.andThen(session.setModel(params.sessionId, selected.model)))
-        recordSessionSnapshot(params.sessionId, activeLoaded)
+        recordSessionSnapshot(params.sessionId, activeLoaded, loaded.seq)
       }),
     )
     return {}
@@ -1350,7 +1384,6 @@ function sendAvailableCommands(
 
 function registerMcpServers(
   sdk: OpencodeClient,
-  registered: Map<string, Set<string>>,
   directory: string,
   sessionId: string,
   servers: readonly McpServer[],
@@ -1359,63 +1392,51 @@ function registerMcpServers(
 ) {
   if (isStale?.()) return Effect.void
   const started = performance.now()
-  const current = registered.get(sessionId) ?? new Set<string>()
-  registered.set(sessionId, current)
-  const pending = new Set<string>()
+  const deduped = new Map<string, { server: McpServer; config: ReturnType<typeof mcpConfig> }>()
+  for (const server of servers) {
+    deduped.set(server.name, { server, config: mcpConfig(server) })
+  }
+  const entries = Array.from(deduped.values())
   const headers = mcpVersion
     ? {
         "x-opencode-mcp-client": mcpVersion.clientId,
         "x-opencode-mcp-seq": String(mcpVersion.seq),
+        "x-opencode-mcp-session": sessionId,
       }
     : undefined
 
   return Effect.all(
-    servers
-      .map((server) => ({ server, config: mcpConfig(server) }))
-      .filter((entry) => {
-        const key = mcpRegistrationKey(entry.server.name, entry.config)
-        if (current.has(key) || pending.has(key)) return false
-        pending.add(key)
-        return true
-      })
-      .map((entry) =>
-        Effect.suspend(() => {
-          if (isStale?.()) return Effect.void
-          return request(
-            () =>
-              sdk.mcp.add(
-                {
-                  directory,
-                  name: entry.server.name,
-                  config: entry.config,
-                },
-                {
-                  throwOnError: true,
-                  ...(headers ? { headers } : {}),
-                },
-              ),
-            "mcp",
-          ).pipe(
-            Effect.tap(() => Effect.sync(() => current.add(mcpRegistrationKey(entry.server.name, entry.config)))),
-            Effect.ignore,
-          )
-        }),
-      ),
+    entries.map((entry) =>
+      Effect.suspend(() => {
+        if (isStale?.()) return Effect.void
+        return request(
+          () =>
+            sdk.mcp.add(
+              {
+                directory,
+                name: entry.server.name,
+                config: entry.config,
+              },
+              {
+                throwOnError: true,
+                ...(headers ? { headers } : {}),
+              },
+            ),
+          "mcp",
+        ).pipe(Effect.ignore)
+      }),
+    ),
     { concurrency: "unbounded" },
   ).pipe(
     Effect.tap(() =>
       Effect.sync(() =>
         ACPProfile.duration("acp.mcp.register", started, {
-          count: pending.size,
+          count: entries.length,
         }),
       ),
     ),
     Effect.asVoid,
   )
-}
-
-function mcpRegistrationKey(name: string, config: ReturnType<typeof mcpConfig>) {
-  return `${name}:${stableStringify(config)}`
 }
 
 function mcpConfig(server: McpServer) {
@@ -1431,15 +1452,6 @@ function mcpConfig(server: McpServer) {
     command: [server.command, ...server.args],
     environment: Object.fromEntries(server.env.map((entry) => [entry.name, entry.value])),
   }
-}
-
-function stableStringify(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`
-  if (!value || typeof value !== "object") return JSON.stringify(value)
-  return `{${Object.entries(value)
-    .toSorted(([a], [b]) => a.localeCompare(b))
-    .map(([key, item]) => `${JSON.stringify(key)}:${stableStringify(item)}`)
-    .join(",")}}`
 }
 
 function restoreFromMessages(messages: readonly MessageInfo[]) {
