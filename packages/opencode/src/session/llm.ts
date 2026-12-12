@@ -22,6 +22,7 @@ import { EventV2 } from "@opencode-ai/core/event"
 import { Wildcard } from "@/util/wildcard"
 import { SessionID } from "@/session/schema"
 import { Auth } from "@/auth"
+import { Env } from "@/env"
 import { EffectBridge } from "@/effect/bridge"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import * as Option from "effect/Option"
@@ -224,10 +225,13 @@ const live: Layer.Layer<
       // Runtime seam: native is an opt-in adapter over @opencode-ai/llm. It
       // either returns a ready LLMEvent stream or a concrete fallback reason.
       if (flags.experimentalNativeLlm) {
+        const envService = Option.getOrUndefined(yield* Effect.serviceOption(Env.Service))
+        const envs = envService ? yield* envService.all() : process.env
         const native = LLMNativeRuntime.stream({
           model: input.model,
           provider: item,
           auth: info,
+          env: envs,
           llmClient,
           messages: prepared.messages,
           tools: prepared.tools,
@@ -390,6 +394,7 @@ export const defaultLayer = Layer.suspend(() =>
   layer.pipe(
     Layer.provide(Auth.defaultLayer),
     Layer.provide(Config.defaultLayer),
+    Layer.provide(Env.defaultLayer),
     Layer.provide(Provider.defaultLayer),
     Layer.provide(Plugin.defaultLayer),
     Layer.provide(
@@ -404,6 +409,7 @@ export const hasToolCalls = LLMRequestPrep.hasToolCalls
 export const node = LayerNode.make(layer, [
   Auth.node,
   Config.node,
+  Env.node,
   Provider.node,
   Plugin.node,
   Permission.node,

@@ -1,5 +1,5 @@
 import type { Auth } from "@/auth"
-import type { Provider } from "@/provider/provider"
+import { Provider } from "@/provider/provider"
 import { ProviderTransform } from "@/provider/transform"
 import { errorMessage } from "@/util/error"
 import { isRecord } from "@/util/record"
@@ -30,6 +30,7 @@ type StreamInput = {
   readonly model: Provider.Model
   readonly provider: Provider.Info
   readonly auth: Auth.Info | undefined
+  readonly env?: Record<string, string | undefined>
   readonly llmClient: LLMClientShape
   readonly messages: ModelMessage[]
   readonly tools: Record<string, Tool>
@@ -43,13 +44,26 @@ type StreamInput = {
   readonly abort: AbortSignal
 }
 
-export function status(input: Pick<StreamInput, "model" | "provider" | "auth">): RuntimeStatus {
-  return statusWithFetch(input, providerFetch(input))
+function resolveBaseURL(input: Pick<StreamInput, "model" | "provider" | "env">): string | undefined {
+  const envs = input.env ?? process.env
+  const optionBaseURL =
+    typeof input.provider.options.baseURL === "string" && input.provider.options.baseURL !== ""
+      ? input.provider.options.baseURL
+      : undefined
+  const raw = optionBaseURL || input.model.api.url || Provider.envBaseURL(input.model.providerID, envs)
+  if (!raw) return undefined
+  return raw.replace(/\$\{([^}]+)\}/g, (item, key) => envs[String(key)] ?? item)
+}
+
+export function status(input: Pick<StreamInput, "model" | "provider" | "auth" | "env">): RuntimeStatus {
+  const baseURL = resolveBaseURL(input)
+  return statusWithFetch(input, providerFetch(input, baseURL), baseURL)
 }
 
 function statusWithFetch(
-  input: Pick<StreamInput, "model" | "provider" | "auth">,
+  input: Pick<StreamInput, "model" | "provider" | "auth" | "env">,
   fetch: typeof globalThis.fetch | undefined,
+  baseURL: string | undefined,
 ): RuntimeStatus {
   const providerID = input.model.providerID
   if (providerID !== "openai" && providerID !== "anthropic" && !providerID.startsWith("opencode"))
@@ -67,13 +81,14 @@ function statusWithFetch(
   return {
     type: "supported",
     apiKey,
-    baseURL: typeof input.provider.options.baseURL === "string" ? input.provider.options.baseURL : undefined,
+    baseURL,
   }
 }
 
 export function stream(input: StreamInput): StreamResult {
-  const fetch = providerFetch(input)
-  const current = statusWithFetch(input, fetch)
+  const baseURL = resolveBaseURL(input)
+  const fetch = providerFetch(input, baseURL)
+  const current = statusWithFetch(input, fetch, baseURL)
   if (current.type === "unsupported") return current
 
   // Integration point with @opencode-ai/llm: native-request lowers session data
@@ -145,8 +160,12 @@ export function stream(input: StreamInput): StreamResult {
   }
 }
 
-function providerFetch(input: Pick<StreamInput, "provider" | "auth">): typeof globalThis.fetch | undefined {
+function providerFetch(
+  input: Pick<StreamInput, "model" | "provider" | "auth">,
+  baseURL: string | undefined,
+): typeof globalThis.fetch | undefined {
   if (input.provider.id !== "openai" || input.auth?.type !== "oauth") return undefined
+  if (Provider.isCustomEndpoint(input.model.providerID, baseURL, input.auth)) return undefined
   const value: unknown = input.provider.options.fetch
   if (typeof value !== "function") return undefined
   return value as typeof globalThis.fetch

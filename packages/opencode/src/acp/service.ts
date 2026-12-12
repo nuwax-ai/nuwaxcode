@@ -30,6 +30,7 @@ import {
   type SetSessionModeResponse,
 } from "@agentclientprotocol/sdk"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
+import { KeyedMutex } from "@opencode-ai/core/effect/keyed-mutex"
 import type { Message, OpencodeClient, SessionMessageResponse } from "@opencode-ai/sdk/v2"
 import { Context, Effect, Layer, ManagedRuntime } from "effect"
 import * as ACPError from "./error"
@@ -82,7 +83,9 @@ export function make(input: {
   const session = input.session ?? makeSessionService()
   const directoryService = input.directory ?? makeDirectoryService(input.sdk)
   const registeredMcp = new Map<string, Set<string>>()
-  const sessionSnapshots = new Map<string, Directory.Snapshot>()
+  const sessionSnapshots = new Map<string, { snapshot: Directory.Snapshot; seq: number }>()
+  const sessionLocks = KeyedMutex.makeUnsafe<string>()
+  let snapshotLoadSeq = 0
   const invalidateDirectory = (directory?: string) => {
     const effect = directoryService.invalidate?.(directory)
     if (effect) Effect.runSync(effect)
@@ -175,33 +178,63 @@ export function make(input: {
     return snapshot
   })
 
-  const reconcileSessionSnapshot = Effect.fn("ACP.reconcileSessionSnapshot")(function* (
-    state: ACPSession.Info,
-    snapshot: Directory.Snapshot,
-  ) {
-    const previous = sessionSnapshots.get(state.id)
-    if (previous === snapshot) return { state, snapshot }
-    sessionSnapshots.set(state.id, snapshot)
-    if (!previous) return { state, snapshot }
-    const { model, fellBack } = snapshotConfigChanged(previous, snapshot, state.model)
-      ? resolveRestoredModel(state.model, snapshot)
-      : resolveActiveModel(state.model, snapshot)
-    if (!fellBack) return { state, snapshot }
-    const variant = selectVariant(snapshot, model)
-    const updated = yield* session
-      .setVariant(state.id, variant)
-      .pipe(Effect.andThen(session.setModel(state.id, model)))
-    return { state: updated, snapshot }
+  const loadDirectorySnapshot = Effect.fn("ACP.loadDirectorySnapshot")(function* (cwd: string) {
+    const seq = ++snapshotLoadSeq
+    const snapshot = yield* directorySnapshot(cwd)
+    return { snapshot, seq }
   })
 
-  const configSnapshot = Effect.fn("ACP.configSnapshot")(function* (state: ACPSession.Info) {
-    const loaded = yield* directorySnapshot(state.cwd)
-    return yield* reconcileSessionSnapshot(state, loaded)
+  const loadRefreshedDirectorySnapshot = Effect.fn("ACP.loadRefreshedDirectorySnapshot")(function* (cwd: string) {
+    const seq = ++snapshotLoadSeq
+    const snapshot = yield* refreshDirectorySnapshot(cwd)
+    return { snapshot, seq }
+  })
+
+  const recordSessionSnapshot = (sessionId: string, loaded: { snapshot: Directory.Snapshot; seq: number }) => {
+    const current = sessionSnapshots.get(sessionId)
+    if (!current || loaded.seq >= current.seq) {
+      sessionSnapshots.set(sessionId, loaded)
+    }
+  }
+
+  const reconcileSessionSnapshotLocked = Effect.fn("ACP.reconcileSessionSnapshot")(function* (
+    sessionId: string,
+    loaded: { snapshot: Directory.Snapshot; seq: number },
+  ) {
+    // Re-read fresh session state inside the per-session mutex so concurrent
+    // config updates/reconciliations never leave another caller using a stale model.
+    const state = yield* session.get(sessionId)
+    const previous = sessionSnapshots.get(sessionId)
+    if (previous) {
+      if (previous.snapshot === loaded.snapshot) {
+        if (loaded.seq > previous.seq) sessionSnapshots.set(sessionId, loaded)
+        return { state, snapshot: previous.snapshot }
+      }
+      if (loaded.seq < previous.seq) {
+        return { state, snapshot: previous.snapshot }
+      }
+    }
+    const snapshot = loaded.snapshot
+    let nextState = state
+    if (previous) {
+      const { model, fellBack } = snapshotConfigChanged(previous.snapshot, snapshot, state.model)
+        ? resolveRestoredModel(state.model, snapshot)
+        : resolveActiveModel(state.model, snapshot)
+      if (fellBack) {
+        const variant = selectVariant(snapshot, model)
+        nextState = yield* session
+          .setVariant(state.id, variant)
+          .pipe(Effect.andThen(session.setModel(state.id, model)))
+      }
+    }
+    sessionSnapshots.set(sessionId, loaded)
+    return { state: nextState, snapshot }
   })
 
   const newSession = Effect.fn("ACP.newSession")(function* (params: NewSessionRequest) {
     const started = performance.now()
-    const snapshot = yield* directorySnapshot(params.cwd)
+    const loaded = yield* loadDirectorySnapshot(params.cwd)
+    const snapshot = loaded.snapshot
     const selected = selectDefaultModel(snapshot)
     const variant = selectVariant(snapshot, selected)
     const modeId = snapshot.availableModes.length > 0 ? snapshot.defaultModeID : undefined
@@ -237,7 +270,7 @@ export function make(input: {
       modeId,
       systemPrompt: metaSystemPrompt,
     })
-    sessionSnapshots.set(state.id, snapshot)
+    recordSessionSnapshot(state.id, loaded)
 
     yield* registerMcpServers(input.sdk, registeredMcp, params.cwd, state.id, params.mcpServers)
     yield* sendAvailableCommands(input.connection, state.id, snapshot)
@@ -255,7 +288,8 @@ export function make(input: {
   })
 
   const loadSession = Effect.fn("ACP.loadSession")(function* (params: LoadSessionRequest) {
-    const snapshot = yield* refreshDirectorySnapshot(params.cwd)
+    const loaded = yield* loadRefreshedDirectorySnapshot(params.cwd)
+    const snapshot = loaded.snapshot
     yield* request(
       () => input.sdk.session.get({ directory: params.cwd, sessionID: params.sessionId }, { throwOnError: true }),
       "session",
@@ -267,15 +301,20 @@ export function make(input: {
     const restored = restoreFromMessages(messages.map((item) => item.info))
     // 切模型重建进程后 session 旧模型引用可能已不在新进程注册表中——回退当前默认
     const { model, fellBack } = resolveRestoredModel(restored.model, snapshot)
-    const state = yield* session.load({
-      id: params.sessionId,
-      cwd: params.cwd,
-      mcpServers: params.mcpServers,
-      model,
-      variant: fellBack ? selectVariant(snapshot, model) : (restored.variant ?? selectVariant(snapshot, model)),
-      modeId: restored.modeId ?? (snapshot.availableModes.length > 0 ? snapshot.defaultModeID : undefined),
-    })
-    sessionSnapshots.set(state.id, snapshot)
+    const state = yield* sessionLocks.withLock(params.sessionId)(
+      Effect.gen(function* () {
+        const next = yield* session.load({
+          id: params.sessionId,
+          cwd: params.cwd,
+          mcpServers: params.mcpServers,
+          model,
+          variant: fellBack ? selectVariant(snapshot, model) : (restored.variant ?? selectVariant(snapshot, model)),
+          modeId: restored.modeId ?? (snapshot.availableModes.length > 0 ? snapshot.defaultModeID : undefined),
+        })
+        recordSessionSnapshot(next.id, loaded)
+        return next
+      }),
+    )
 
     yield* registerMcpServers(input.sdk, registeredMcp, params.cwd, state.id, params.mcpServers)
     yield* sendAvailableCommands(input.connection, state.id, snapshot)
@@ -337,7 +376,8 @@ export function make(input: {
   })
 
   const resumeSession = Effect.fn("ACP.resumeSession")(function* (params: ResumeSessionRequest) {
-    const snapshot = yield* refreshDirectorySnapshot(params.cwd)
+    const loaded = yield* loadRefreshedDirectorySnapshot(params.cwd)
+    const snapshot = loaded.snapshot
     yield* request(
       () => input.sdk.session.get({ directory: params.cwd, sessionID: params.sessionId }, { throwOnError: true }),
       "session",
@@ -353,15 +393,20 @@ export function make(input: {
     const restored = restoreFromMessages(messages.map((item) => item.info))
     // 切模型重建进程后 session 旧模型引用可能已不在新进程注册表中——回退当前默认
     const { model, fellBack } = resolveRestoredModel(restored.model, snapshot)
-    const state = yield* session.load({
-      id: params.sessionId,
-      cwd: params.cwd,
-      mcpServers: params.mcpServers ?? [],
-      model,
-      variant: fellBack ? selectVariant(snapshot, model) : (restored.variant ?? selectVariant(snapshot, model)),
-      modeId: restored.modeId ?? (snapshot.availableModes.length > 0 ? snapshot.defaultModeID : undefined),
-    })
-    sessionSnapshots.set(state.id, snapshot)
+    const state = yield* sessionLocks.withLock(params.sessionId)(
+      Effect.gen(function* () {
+        const next = yield* session.load({
+          id: params.sessionId,
+          cwd: params.cwd,
+          mcpServers: params.mcpServers ?? [],
+          model,
+          variant: fellBack ? selectVariant(snapshot, model) : (restored.variant ?? selectVariant(snapshot, model)),
+          modeId: restored.modeId ?? (snapshot.availableModes.length > 0 ? snapshot.defaultModeID : undefined),
+        })
+        recordSessionSnapshot(next.id, loaded)
+        return next
+      }),
+    )
 
     yield* registerMcpServers(input.sdk, registeredMcp, params.cwd, state.id, params.mcpServers ?? [])
     yield* sendAvailableCommands(input.connection, state.id, snapshot)
@@ -388,9 +433,14 @@ export function make(input: {
   })
 
   const closeSession = Effect.fn("ACP.closeSession")(function* (params: CloseSessionRequest) {
-    const removed = yield* session.remove(params.sessionId)
-    registeredMcp.delete(params.sessionId)
-    sessionSnapshots.delete(params.sessionId)
+    const removed = yield* sessionLocks.withLock(params.sessionId)(
+      Effect.gen(function* () {
+        const state = yield* session.remove(params.sessionId)
+        registeredMcp.delete(params.sessionId)
+        sessionSnapshots.delete(params.sessionId)
+        return state
+      }),
+    )
     if (!removed) return {}
 
     yield* abortBackingSession(removed)
@@ -403,7 +453,8 @@ export function make(input: {
   })
 
   const forkSession = Effect.fn("ACP.forkSession")(function* (params: ForkSessionRequest) {
-    const snapshot = yield* refreshDirectorySnapshot(params.cwd)
+    const loaded = yield* loadRefreshedDirectorySnapshot(params.cwd)
+    const snapshot = loaded.snapshot
     const forked = yield* request(
       () =>
         input.sdk.session.fork(
@@ -431,7 +482,7 @@ export function make(input: {
       variant: fellBack ? selectVariant(snapshot, model) : (restored.variant ?? selectVariant(snapshot, model)),
       modeId: restored.modeId ?? (snapshot.availableModes.length > 0 ? snapshot.defaultModeID : undefined),
     })
-    sessionSnapshots.set(state.id, snapshot)
+    recordSessionSnapshot(state.id, loaded)
 
     yield* registerMcpServers(input.sdk, registeredMcp, params.cwd, state.id, params.mcpServers ?? [])
     yield* sendAvailableCommands(input.connection, state.id, snapshot)
@@ -455,52 +506,70 @@ export function make(input: {
       return yield* new ACPError.InvalidConfigOptionError({ configId: params.configId })
     }
 
+    const loaded = yield* loadDirectorySnapshot(current.cwd)
+
     if (params.configId === "model") {
-      const snapshot = yield* directorySnapshot(current.cwd)
-      const selected = yield* parseSelectedModel(snapshot, params.value)
-      const variant = selected.variant ?? selectVariant(snapshot, selected.model)
-      const state = yield* session
-        .setVariant(params.sessionId, Directory.variants(snapshot, selected.model) ? variant : undefined)
-        .pipe(Effect.andThen(session.setModel(params.sessionId, selected.model)))
-      sessionSnapshots.set(params.sessionId, snapshot)
-      return {
-        configOptions: configOptions(snapshot, {
-          model: state.model ?? selected.model,
-          variant: state.variant,
-          modeId: state.modeId,
+      return yield* sessionLocks.withLock(params.sessionId)(
+        Effect.gen(function* () {
+          const previous = sessionSnapshots.get(params.sessionId)
+          const activeLoaded =
+            previous && loaded.seq < previous.seq && previous.snapshot !== loaded.snapshot ? previous : loaded
+          const snapshot = activeLoaded.snapshot
+          const selected = yield* parseSelectedModel(snapshot, params.value as string)
+          const variant = selected.variant ?? selectVariant(snapshot, selected.model)
+          const state = yield* session
+            .setVariant(params.sessionId, Directory.variants(snapshot, selected.model) ? variant : undefined)
+            .pipe(Effect.andThen(session.setModel(params.sessionId, selected.model)))
+          recordSessionSnapshot(params.sessionId, activeLoaded)
+          return {
+            configOptions: configOptions(snapshot, {
+              model: state.model ?? selected.model,
+              variant: state.variant,
+              modeId: state.modeId,
+            }),
+          }
         }),
-      }
+      )
     }
 
-    const { state: synced, snapshot } = yield* configSnapshot(current)
-
     if (params.configId === "effort") {
-      const model = synced.model ?? selectDefaultModel(snapshot)
-      const variants = Directory.variants(snapshot, model)
-      if (!variants || !Object.keys(variants).includes(params.value)) {
-        return yield* new ACPError.InvalidEffortError({ effort: params.value })
-      }
-      const state = yield* session.setVariant(params.sessionId, params.value)
-      return {
-        configOptions: configOptions(snapshot, {
-          model: state.model ?? model,
-          variant: state.variant,
-          modeId: state.modeId,
+      return yield* sessionLocks.withLock(params.sessionId)(
+        Effect.gen(function* () {
+          const { state: synced, snapshot } = yield* reconcileSessionSnapshotLocked(params.sessionId, loaded)
+          const model = synced.model ?? selectDefaultModel(snapshot)
+          const variants = Directory.variants(snapshot, model)
+          if (!variants || !Object.keys(variants).includes(params.value as string)) {
+            return yield* new ACPError.InvalidEffortError({ effort: params.value as string })
+          }
+          const state = yield* session.setVariant(params.sessionId, params.value as string)
+          return {
+            configOptions: configOptions(snapshot, {
+              model: state.model ?? model,
+              variant: state.variant,
+              modeId: state.modeId,
+            }),
+          }
         }),
-      }
+      )
     }
 
     if (params.configId === "mode") {
-      if (!snapshot.availableModes.some((mode) => mode.id === params.value)) {
-        return yield* new ACPError.InvalidModeError({ mode: params.value })
-      }
-      const state = yield* session.setMode(params.sessionId, params.value)
+      const result = yield* sessionLocks.withLock(params.sessionId)(
+        Effect.gen(function* () {
+          const { snapshot } = yield* reconcileSessionSnapshotLocked(params.sessionId, loaded)
+          if (!snapshot.availableModes.some((mode) => mode.id === params.value)) {
+            return yield* new ACPError.InvalidModeError({ mode: params.value as string })
+          }
+          const state = yield* session.setMode(params.sessionId, params.value as string)
+          return { state, snapshot }
+        }),
+      )
       yield* sendCurrentModeUpdate(params.sessionId, params.value)
       return {
-        configOptions: configOptions(snapshot, {
-          model: state.model ?? selectDefaultModel(snapshot),
-          variant: state.variant,
-          modeId: state.modeId,
+        configOptions: configOptions(result.snapshot, {
+          model: result.state.model ?? selectDefaultModel(result.snapshot),
+          variant: result.state.variant,
+          modeId: result.state.modeId,
         }),
       }
     }
@@ -510,28 +579,41 @@ export function make(input: {
 
   const setSessionMode = Effect.fn("ACP.setSessionMode")(function* (params: SetSessionModeRequest) {
     const current = yield* session.get(params.sessionId)
-    const { snapshot } = yield* configSnapshot(current)
-    if (!snapshot.availableModes.some((mode) => mode.id === params.modeId)) {
-      return yield* new ACPError.InvalidModeError({ mode: params.modeId })
-    }
-    yield* session.setMode(params.sessionId, params.modeId)
+    const loaded = yield* loadDirectorySnapshot(current.cwd)
+    yield* sessionLocks.withLock(params.sessionId)(
+      Effect.gen(function* () {
+        const { snapshot } = yield* reconcileSessionSnapshotLocked(params.sessionId, loaded)
+        if (!snapshot.availableModes.some((mode) => mode.id === params.modeId)) {
+          return yield* new ACPError.InvalidModeError({ mode: params.modeId })
+        }
+        yield* session.setMode(params.sessionId, params.modeId)
+      }),
+    )
     yield* sendCurrentModeUpdate(params.sessionId, params.modeId)
     return {}
   })
 
   const setSessionModel = Effect.fn("ACP.setSessionModel")(function* (params: SetSessionModelRequest) {
     const current = yield* session.get(params.sessionId)
-    const snapshot = yield* directorySnapshot(current.cwd)
-    const selected = yield* parseSelectedModel(snapshot, params.modelId)
-    yield* session
-      .setVariant(
-        params.sessionId,
-        Directory.variants(snapshot, selected.model)
-          ? (selected.variant ?? selectVariant(snapshot, selected.model))
-          : undefined,
-      )
-      .pipe(Effect.andThen(session.setModel(params.sessionId, selected.model)))
-    sessionSnapshots.set(params.sessionId, snapshot)
+    const loaded = yield* loadDirectorySnapshot(current.cwd)
+    yield* sessionLocks.withLock(params.sessionId)(
+      Effect.gen(function* () {
+        const previous = sessionSnapshots.get(params.sessionId)
+        const activeLoaded =
+          previous && loaded.seq < previous.seq && previous.snapshot !== loaded.snapshot ? previous : loaded
+        const snapshot = activeLoaded.snapshot
+        const selected = yield* parseSelectedModel(snapshot, params.modelId)
+        yield* session
+          .setVariant(
+            params.sessionId,
+            Directory.variants(snapshot, selected.model)
+              ? (selected.variant ?? selectVariant(snapshot, selected.model))
+              : undefined,
+          )
+          .pipe(Effect.andThen(session.setModel(params.sessionId, selected.model)))
+        recordSessionSnapshot(params.sessionId, activeLoaded)
+      }),
+    )
     return {}
   })
 
@@ -549,14 +631,20 @@ export function make(input: {
     setSessionModel,
     prompt: Effect.fn("ACP.prompt")(function* (params: PromptRequest) {
       const initial = yield* session.get(params.sessionId)
-      const rawSnapshot = yield* directorySnapshot(initial.cwd)
-      const { state: current, snapshot } = yield* reconcileSessionSnapshot(initial, rawSnapshot)
-      const { model: selected, fellBack } = resolveActiveModel(current.model, snapshot)
-      if (!current.model || fellBack) {
-        // 首次或旧引用失效（切模型重建）：把 session 引用切到当前生效模型，
-        // 后续 prompt 不再走回退分支
-        yield* session.setModel(params.sessionId, selected)
-      }
+      const loaded = yield* loadDirectorySnapshot(initial.cwd)
+      const { current, snapshot, selected } = yield* sessionLocks.withLock(params.sessionId)(
+        Effect.gen(function* () {
+          const reconciled = yield* reconcileSessionSnapshotLocked(params.sessionId, loaded)
+          const resolved = resolveActiveModel(reconciled.state.model, reconciled.snapshot)
+          let state = reconciled.state
+          if (!state.model || resolved.fellBack) {
+            // 首次或旧引用失效（切模型重建）：把 session 引用切到当前生效模型，
+            // 后续 prompt 不再走回退分支
+            state = yield* session.setModel(params.sessionId, resolved.model)
+          }
+          return { current: state, snapshot: reconciled.snapshot, selected: resolved.model }
+        }),
+      )
       const variant = current.variant ?? selectVariant(snapshot, selected)
       const modeId = current.modeId ?? (snapshot.availableModes.length > 0 ? snapshot.defaultModeID : undefined)
       const parts = promptContentToParts(params.prompt)
@@ -938,9 +1026,15 @@ function sameModel(
 function snapshotConfigSignature(snapshot: Directory.Snapshot): string {
   return JSON.stringify({
     configuredModel: snapshot.configuredModel ?? null,
+    configuredModelOrigin: snapshot.configuredModel
+      ? (Provider.modelEndpointOrigin(snapshot.providers, snapshot.configuredModel) ?? null)
+      : null,
     configuredProviders: snapshot.configuredProviders ?? null,
     customEndpointModels: snapshot.customEndpointModels ?? null,
     defaultModel: snapshot.defaultModel ?? null,
+    defaultModelOrigin: snapshot.defaultModel
+      ? (Provider.modelEndpointOrigin(snapshot.providers, snapshot.defaultModel) ?? null)
+      : null,
   })
 }
 
@@ -951,6 +1045,9 @@ function snapshotConfigChanged(
 ): boolean {
   if (snapshotConfigSignature(prev) !== snapshotConfigSignature(next)) return true
   if (!activeModel) return false
+  if (prev.providers[activeModel.providerID]?.source !== next.providers[activeModel.providerID]?.source) {
+    return true
+  }
   return (
     Provider.modelEndpointOrigin(prev.providers, activeModel) !==
     Provider.modelEndpointOrigin(next.providers, activeModel)

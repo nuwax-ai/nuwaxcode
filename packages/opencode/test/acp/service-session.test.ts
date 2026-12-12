@@ -2368,6 +2368,295 @@ describe("ACP service sessions", () => {
     await Effect.runPromise(service.prompt({ sessionId: s3.sessionId, prompt: [{ type: "text", text: "hi" }] }))
     expect(prompts[2]?.model).toEqual({ providerID: "openai", modelID: "gpt-5.5" })
   })
+
+  it("reconciles open session when default model endpoint changes to intranet while model ID stays the same", async () => {
+    const openaiID = ProviderV2.ID.openai
+    const oldModelID = ModelV2.ID.make("gpt-5.4")
+    const newModelID = ModelV2.ID.make("gpt-5.5")
+    let reloaded = false
+    let nextId = 0
+    const prompts: Array<{ model?: { providerID: string; modelID: string } }> = []
+    const service = ACPService.make({
+      sdk: {
+        config: {
+          providers: () =>
+            Promise.resolve({
+              data: {
+                providers: [
+                  {
+                    ...provider,
+                    id: openaiID,
+                    name: "OpenAI",
+                    options: {},
+                    models: {
+                      "gpt-5.4": {
+                        ...provider.models[modelID]!,
+                        id: oldModelID,
+                        providerID: openaiID,
+                        api: { id: oldModelID, url: "https://api.openai.com/v1", npm: "@ai-sdk/openai" },
+                      },
+                      "gpt-5.5": {
+                        ...provider.models[modelID]!,
+                        id: newModelID,
+                        providerID: openaiID,
+                        api: {
+                          id: newModelID,
+                          url: reloaded ? "http://127.0.0.1:18432/v1" : "https://api.openai.com/v1",
+                          npm: "@ai-sdk/openai",
+                        },
+                      },
+                    },
+                  },
+                ],
+                default: {},
+              },
+            }),
+          get: () =>
+            Promise.resolve({
+              data: {
+                model: "openai/gpt-5.5",
+                provider: {
+                  openai: {
+                    models: {
+                      "gpt-5.4": { provider: { api: "https://api.openai.com/v1" } },
+                      "gpt-5.5": {
+                        provider: {
+                          api: reloaded ? "http://127.0.0.1:18432/v1" : "https://api.openai.com/v1",
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            }),
+        },
+        app: {
+          agents: () =>
+            Promise.resolve({
+              data: [
+                { name: "build", mode: "primary", permission: [], options: {} },
+                { name: "plan", mode: "primary", description: "Plan first", permission: [], options: {} },
+              ],
+            }),
+          skills: () => Promise.resolve({ data: [] }),
+        },
+        command: {
+          list: () => Promise.resolve({ data: [] }),
+        },
+        session: {
+          create: () => Promise.resolve({ data: { id: `ses_ep_${++nextId}` } }),
+          list: () => Promise.resolve({ data: [] }),
+          prompt: (input: { model?: { providerID: string; modelID: string } }) => {
+            prompts.push(input)
+            return Promise.resolve({
+              data: {
+                info: assistantInfo({ input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }),
+                parts: [],
+              },
+            })
+          },
+        },
+        mcp: {
+          add: () => Promise.resolve({ data: {} }),
+        },
+      } as unknown as OpencodeClient,
+      connection: {
+        sessionUpdate: () => Promise.resolve(),
+      },
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    // Open session on default gpt-5.5 (public), then switch to gpt-5.4 (same public origin)
+    const s1 = await Effect.runPromise(service.newSession({ cwd: "/workspace-default-ep", mcpServers: [] }))
+    expect(select(s1, "model")?.currentValue).toBe("openai/gpt-5.5")
+    await Effect.runPromise(service.setSessionModel({ sessionId: s1.sessionId, modelId: "openai/gpt-5.4" }))
+
+    // Reload: default model ID stays openai/gpt-5.5, but its endpoint moves to intranet
+    reloaded = true
+    GlobalBus.emit("event", {
+      directory: "/workspace-default-ep",
+      payload: { type: "server.instance.disposed", properties: {} },
+    })
+
+    await Effect.runPromise(service.prompt({ sessionId: s1.sessionId, prompt: [{ type: "text", text: "hi" }] }))
+    expect(prompts[0]?.model).toEqual({ providerID: "openai", modelID: "gpt-5.5" })
+
+    // Same reload check via setSessionConfigOption(mode="plan") before prompt
+    reloaded = false
+    const s2 = await Effect.runPromise(service.newSession({ cwd: "/workspace-default-ep-mode", mcpServers: [] }))
+    await Effect.runPromise(service.setSessionModel({ sessionId: s2.sessionId, modelId: "openai/gpt-5.4" }))
+
+    reloaded = true
+    GlobalBus.emit("event", {
+      directory: "/workspace-default-ep-mode",
+      payload: { type: "server.instance.disposed", properties: {} },
+    })
+    const switched = await Effect.runPromise(
+      service.setSessionConfigOption({ sessionId: s2.sessionId, configId: "mode", value: "plan" }),
+    )
+    expect(select(switched, "model")?.currentValue).toBe("openai/gpt-5.5")
+  })
+
+  it("concurrent prompt waiting on reloaded snapshot uses model reconciled by setSessionConfigOption", async () => {
+    const openaiID = ProviderV2.ID.openai
+    const oldModelID = ModelV2.ID.make("gpt-5.4")
+    const newModelID = ModelV2.ID.make("gpt-5.5")
+    const buildSnapshot = (reloaded: boolean) => ({
+      directory: "/workspace-concurrent",
+      providers: {
+        [openaiID]: {
+          ...provider,
+          id: openaiID,
+          name: "OpenAI",
+          options: {},
+          models: {
+            "gpt-5.4": {
+              ...provider.models[modelID]!,
+              id: oldModelID,
+              providerID: openaiID,
+              api: { id: oldModelID, url: "https://api.openai.com/v1", npm: "@ai-sdk/openai" },
+            },
+            "gpt-5.5": {
+              ...provider.models[modelID]!,
+              id: newModelID,
+              providerID: openaiID,
+              api: {
+                id: newModelID,
+                url: reloaded ? "http://127.0.0.1:18432/v1" : "https://api.openai.com/v1",
+                npm: "@ai-sdk/openai",
+              },
+            },
+          },
+        },
+      } as Record<ProviderV2.ID, Provider.Info>,
+      modelOptions: [
+        { providerID: openaiID, providerName: "OpenAI", modelID: oldModelID, modelName: "GPT 5.4" },
+        { providerID: openaiID, providerName: "OpenAI", modelID: newModelID, modelName: "GPT 5.5" },
+      ],
+      variantsByModel: {},
+      availableModes: [
+        { id: "build", name: "Build" },
+        { id: "plan", name: "Plan" },
+      ],
+      defaultModeID: "build",
+      availableCommands: [],
+      defaultModel: { providerID: openaiID, modelID: reloaded ? newModelID : oldModelID },
+      configuredModel: { providerID: openaiID, modelID: reloaded ? newModelID : oldModelID },
+      configuredProviders: [openaiID],
+      ...(reloaded ? { customEndpointModels: { openai: ["gpt-5.5"] } } : {}),
+    })
+
+    const snapOld = buildSnapshot(false)
+    const snapNew = buildSnapshot(true)
+
+    let pendingResolve: ((snap: typeof snapNew) => void) | undefined
+    let holdNextGet = false
+    let currentSnap = snapOld
+    let nextId = 0
+    const prompts: Array<{ model?: { providerID: string; modelID: string } }> = []
+
+    const service = ACPService.make({
+      directory: {
+        get: () => {
+          if (holdNextGet) {
+            holdNextGet = false
+            return Effect.promise(
+              () =>
+                new Promise<typeof snapNew>((resolve) => {
+                  pendingResolve = resolve
+                }),
+            )
+          }
+          return Effect.succeed(currentSnap)
+        },
+        refresh: () => Effect.succeed(currentSnap),
+        variants: () => undefined,
+      },
+      sdk: {
+        session: {
+          create: () => Promise.resolve({ data: { id: `ses_conc_${++nextId}` } }),
+          list: () => Promise.resolve({ data: [] }),
+          prompt: (input: { model?: { providerID: string; modelID: string } }) => {
+            prompts.push(input)
+            return Promise.resolve({
+              data: {
+                info: assistantInfo({ input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }),
+                parts: [],
+              },
+            })
+          },
+        },
+        mcp: {
+          add: () => Promise.resolve({ data: {} }),
+        },
+      } as unknown as OpencodeClient,
+      connection: {
+        sessionUpdate: () => Promise.resolve(),
+      },
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    // Case 1: prompt starts, pauses waiting for reloaded snapNew while mode switch finishes reconciling
+    const s1 = await Effect.runPromise(service.newSession({ cwd: "/workspace-concurrent", mcpServers: [] }))
+    expect(select(s1, "model")?.currentValue).toBe("openai/gpt-5.4")
+
+    currentSnap = snapNew
+    holdNextGet = true
+    const promptPromise = Effect.runPromise(
+      service.prompt({ sessionId: s1.sessionId, prompt: [{ type: "text", text: "hi" }] }),
+    )
+    // Wait a microtask so prompt enters directory.get() and pauses on pendingResolve
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(pendingResolve).toBeDefined()
+
+    const switched = await Effect.runPromise(
+      service.setSessionConfigOption({ sessionId: s1.sessionId, configId: "mode", value: "plan" }),
+    )
+    expect(select(switched, "model")?.currentValue).toBe("openai/gpt-5.5")
+
+    pendingResolve!(snapNew)
+    pendingResolve = undefined
+    await promptPromise
+    expect(prompts[0]?.model).toEqual({ providerID: "openai", modelID: "gpt-5.5" })
+
+    // Case 2: prompt started before reload and later wakes up with stale snapOld after mode switch reconciled to snapNew
+    currentSnap = snapOld
+    const s2 = await Effect.runPromise(service.newSession({ cwd: "/workspace-concurrent", mcpServers: [] }))
+    expect(select(s2, "model")?.currentValue).toBe("openai/gpt-5.4")
+
+    holdNextGet = true
+    const stalePromptPromise = Effect.runPromise(
+      service.prompt({ sessionId: s2.sessionId, prompt: [{ type: "text", text: "hi" }] }),
+    )
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(pendingResolve).toBeDefined()
+
+    currentSnap = snapNew
+    const switched2 = await Effect.runPromise(
+      service.setSessionConfigOption({ sessionId: s2.sessionId, configId: "mode", value: "plan" }),
+    )
+    expect(select(switched2, "model")?.currentValue).toBe("openai/gpt-5.5")
+
+    // Wake up the stale prompt with the pre-reload snapshot
+    pendingResolve!(snapOld)
+    pendingResolve = undefined
+    await stalePromptPromise
+    expect(prompts[1]?.model).toEqual({ providerID: "openai", modelID: "gpt-5.5" })
+  })
 })
 
 function assistantInfo(

@@ -1274,14 +1274,17 @@ function officialOAuthOrigin(providerID: string, stored?: Auth.Info, fallbackApi
   return fallbackApi || undefined
 }
 
-function envBaseURL(providerID: string, envs: Record<string, string | undefined>): string | undefined {
+export function envBaseURL(
+  providerID: string,
+  envs: Record<string, string | undefined> = process.env,
+): string | undefined {
   if (providerID === "openai") return envs["OPENAI_BASE_URL"] || undefined
   if (providerID === "anthropic") return envs["ANTHROPIC_BASE_URL"] || undefined
   if (providerID === "gitlab") return envs["GITLAB_INSTANCE_URL"] || undefined
   return undefined
 }
 
-function isCustomEndpoint(
+export function isCustomEndpoint(
   providerID: string,
   endpoint: string | undefined,
   stored?: Auth.Info,
@@ -1388,13 +1391,13 @@ export function modelEndpointOrigin(
       : undefined
   const expand = (value?: string) => value?.replace(/\$\{([^}]+)\}/g, (item, key) => envs[String(key)] ?? item)
   if (ref.providerID === "gitlab") {
-    const inst = expand(model.api.url || instanceUrl || baseURL || envBaseURL("gitlab", envs))
+    const inst = expand(model.api.url || instanceUrl || baseURL || envBaseURL("gitlab", envs)) || officialOAuthOrigin("gitlab")
     const instOrigin = endpointOrigin(inst)
     const gw = expand(aiGatewayUrl || (instOrigin && instOrigin !== "https://gitlab.com" ? inst : undefined))
     return combineEndpointOrigins(inst, gw)
   }
   const url = baseURL || model.api.url || aiGatewayUrl || instanceUrl || envBaseURL(ref.providerID, envs)
-  return endpointOrigin(expand(url))
+  return endpointOrigin(expand(url) || officialOAuthOrigin(ref.providerID))
 }
 
 function hasCustomModelEndpoint(
@@ -1878,6 +1881,27 @@ export const layer = Layer.effect(
             parsed.models[modelID] = parsedModel
           }
           database[providerID] = parsed
+        }
+
+        // Clear catalog-inherited model.api.url when a higher-priority provider endpoint is configured
+        // (GitLab instanceUrl/baseURL/api/GITLAB_INSTANCE_URL, or SDK env baseURL such as OPENAI_BASE_URL /
+        // ANTHROPIC_BASE_URL), keeping only explicit per-model config overrides (models.<id>.provider.api).
+        for (const [providerID, entry] of Object.entries(database)) {
+          const cfgProvider = cfg.provider?.[providerID]
+          const clearCatalogUrls =
+            providerID === "gitlab"
+              ? Boolean(providerConfiguredEndpoint(cfgProvider, "gitlab", envs))
+              : Boolean(
+                  envBaseURL(providerID, envs) &&
+                    !(typeof cfgProvider?.options?.baseURL === "string" && cfgProvider.options.baseURL !== "") &&
+                    !(typeof cfgProvider?.api === "string" && cfgProvider.api !== ""),
+                )
+          if (!clearCatalogUrls) continue
+          entry.models = mapValues(entry.models, (m, modelID) => {
+            const explicitModelApi = cfgProvider?.models?.[modelID]?.provider?.api
+            if (typeof explicitModelApi === "string" && explicitModelApi !== "") return m
+            return m.api.url ? { ...m, api: { ...m.api, url: "" } } : m
+          })
         }
 
         // load env

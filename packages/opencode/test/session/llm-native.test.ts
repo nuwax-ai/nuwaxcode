@@ -757,4 +757,61 @@ describe("session.llm-native.request", () => {
       )
     }),
   )
+
+  test("resolves OPENAI_BASE_URL and ANTHROPIC_BASE_URL when provider.options.baseURL and model.api.url are empty", () => {
+    const emptyOpenAIModel: Provider.Model = {
+      ...baseModel,
+      api: { ...baseModel.api, url: "" },
+    }
+    const emptyOpenAIProvider: Provider.Info = {
+      ...providerInfo,
+      options: { apiKey: "intranet-openai-key" },
+    }
+    const openaiStatus = LLMNativeRuntime.status({
+      model: emptyOpenAIModel,
+      provider: emptyOpenAIProvider,
+      auth: undefined,
+      env: { OPENAI_BASE_URL: "http://127.0.0.1:18432/v1" },
+    })
+    expect(openaiStatus).toMatchObject({
+      type: "supported",
+      apiKey: "intranet-openai-key",
+      baseURL: "http://127.0.0.1:18432/v1",
+    })
+
+    const emptyAnthropicModel: Provider.Model = {
+      ...baseModel,
+      providerID: ProviderV2.ID.make("anthropic"),
+      api: { ...baseModel.api, npm: "@ai-sdk/anthropic", url: "" },
+    }
+    const emptyAnthropicProvider: Provider.Info = {
+      ...providerInfo,
+      id: ProviderV2.ID.make("anthropic"),
+      name: "Anthropic",
+      env: ["ANTHROPIC_API_KEY"],
+      options: { apiKey: "intranet-anthropic-key" },
+    }
+    const anthropicStatus = LLMNativeRuntime.status({
+      model: emptyAnthropicModel,
+      provider: emptyAnthropicProvider,
+      auth: undefined,
+      env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:18432/v1" },
+    })
+    expect(anthropicStatus).toMatchObject({
+      type: "supported",
+      apiKey: "intranet-anthropic-key",
+      baseURL: "http://127.0.0.1:18432/v1",
+    })
+
+    // Custom per-model endpoint must never reuse OpenAI OAuth provider fetch
+    const customOAuthStatus = LLMNativeRuntime.status({
+      model: { ...baseModel, api: { ...baseModel.api, url: "http://127.0.0.1:18432/v1" } },
+      provider: { ...providerInfo, options: { apiKey: OAUTH_DUMMY_KEY, fetch: async () => new Response() } },
+      auth: { type: "oauth", refresh: "refresh", access: "access", expires: 1 },
+    })
+    expect(customOAuthStatus).toEqual({
+      type: "unsupported",
+      reason: "OAuth auth requires a provider fetch override",
+    })
+  })
 })

@@ -10,7 +10,7 @@ import {
   OpenRouter,
 } from "@opencode-ai/llm/providers"
 import type { ModelMessage } from "ai"
-import type { Provider } from "@/provider/provider"
+import { Provider } from "@/provider/provider"
 import { isRecord } from "@/util/record"
 
 type ToolInput = {
@@ -142,8 +142,11 @@ const generation = (input: RequestInput) => {
   return Object.values(result).some((value) => value !== undefined) ? result : undefined
 }
 
-const baseURL = (input: Provider.Model | RequestInput) =>
-  "model" in input ? (input.baseURL ?? (input.model.api.url || undefined)) : input.api.url || undefined
+const baseURL = (input: Provider.Model | RequestInput) => {
+  const m = "model" in input ? input.model : input
+  const explicit = "model" in input && input.baseURL ? input.baseURL : undefined
+  return explicit ?? (m.api.url || Provider.envBaseURL(m.providerID) || undefined)
+}
 
 const requireBaseURL = (model: Provider.Model, url: string | undefined) => {
   if (url) return url

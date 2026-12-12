@@ -771,6 +771,154 @@ it.instance(
   },
 )
 
+const providerWithCatalog = (
+  mutate: (catalog: Record<string, ModelsDev.Provider>) => Record<string, ModelsDev.Provider>,
+) => {
+  const patchedModelsDev = Layer.effect(
+    ModelsDev.Service,
+    Effect.gen(function* () {
+      const base = yield* ModelsDev.Service
+      return ModelsDev.Service.of({
+        get: () => base.get().pipe(Effect.map((data) => mutate(structuredClone(data)))),
+        refresh: base.refresh,
+      })
+    }),
+  ).pipe(Layer.provide(ModelsDev.defaultLayer))
+
+  const provider = Provider.layer.pipe(
+    Layer.provide(FSUtil.defaultLayer),
+    Layer.provide(Env.defaultLayer),
+    Layer.provide(Config.defaultLayer),
+    Layer.provide(Auth.defaultLayer),
+    Layer.provide(Plugin.defaultLayer),
+    Layer.provide(patchedModelsDev),
+    Layer.provide(RuntimeFlags.layer({})),
+  )
+  return testEffect(Layer.mergeAll(provider, Env.defaultLayer, Plugin.defaultLayer))
+}
+
+const itCatalogWithPublicApis = providerWithCatalog((catalog) => ({
+  ...catalog,
+  ...(catalog.gitlab
+    ? {
+        gitlab: {
+          ...catalog.gitlab,
+          api: "https://gitlab.com",
+          models: {
+            ...catalog.gitlab.models,
+            ...(catalog.gitlab.models["duo-chat-sonnet-4-5"]
+              ? {
+                  "duo-chat-sonnet-4-5": {
+                    ...catalog.gitlab.models["duo-chat-sonnet-4-5"],
+                    provider: { api: "https://gitlab.com" },
+                  },
+                }
+              : {}),
+          },
+        },
+      }
+    : {}),
+  ...(catalog.openai
+    ? {
+        openai: {
+          ...catalog.openai,
+          api: "https://api.openai.com/v1",
+        },
+      }
+    : {}),
+}))
+
+itCatalogWithPublicApis.instance(
+  "gitlab catalog api=https://gitlab.com does not override intranet instanceUrl or AI gateway",
+  Effect.gen(function* () {
+    const urls: string[] = []
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+          urls.push(url)
+          if (url.includes("/direct_access")) {
+            return new Response(JSON.stringify({ token: "direct-access-token", headers: {} }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            })
+          }
+          return new Response(JSON.stringify({ error: { message: "stop" } }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          })
+        }) as typeof fetch),
+      ),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+
+    const svc = yield* Provider.Service
+    const providers = yield* svc.list()
+    for (const modelID of ["duo-chat-haiku-4-5", "duo-chat-sonnet-4-5"]) {
+      urls.length = 0
+      const model = yield* svc.getModel(ProviderV2.ID.make("gitlab"), ModelV2.ID.make(modelID))
+      const language = yield* svc.getLanguage(model)
+      yield* invokeLanguage(language)
+
+      expect(urls.length).toBeGreaterThanOrEqual(2)
+      expect(urls.some((u) => u.includes("gitlab.com"))).toBe(false)
+      expect(urls.every((u) => u.startsWith("http://127.0.0.1:18432/"))).toBe(true)
+      expect(Provider.modelEndpointOrigin(providers, { providerID: "gitlab", modelID })).toBe(
+        "http://127.0.0.1:18432",
+      )
+    }
+  }),
+  {
+    config: {
+      model: "gitlab/duo-chat-haiku-4-5",
+      provider: {
+        gitlab: {
+          options: {
+            instanceUrl: "http://127.0.0.1:18432",
+            apiKey: "intranet-gitlab-key",
+          },
+        },
+      },
+    },
+  },
+)
+
+itCatalogWithPublicApis.instance(
+  "openai catalog api=https://api.openai.com/v1 does not override OPENAI_BASE_URL",
+  Effect.gen(function* () {
+    yield* set("OPENAI_API_KEY", "intranet-openai-key")
+    yield* set("OPENAI_BASE_URL", "http://127.0.0.1:18432/v1")
+
+    const urls: string[] = []
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+          urls.push(url)
+          return new Response(JSON.stringify({ error: { message: "stop" } }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          })
+        }) as typeof fetch),
+      ),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+
+    const svc = yield* Provider.Service
+    const providers = yield* svc.list()
+    const model = yield* svc.getModel(ProviderV2.ID.openai, ModelV2.ID.make("gpt-5.4"))
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(urls.length).toBeGreaterThanOrEqual(1)
+    expect(urls.some((u) => u.includes("api.openai.com"))).toBe(false)
+    expect(urls.every((u) => u.startsWith("http://127.0.0.1:18432/v1/"))).toBe(true)
+    expect(Provider.modelEndpointOrigin(providers, { providerID: "openai", modelID: "gpt-5.4" })).toBe(
+      "http://127.0.0.1:18432",
+    )
+  }),
+)
+
 it.instance(
   "gitlab intranet instanceUrl is not overridden by stale provider.gitlab.api=https://gitlab.com",
   Effect.gen(function* () {
