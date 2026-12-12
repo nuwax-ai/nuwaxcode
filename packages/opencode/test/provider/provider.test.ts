@@ -661,6 +661,117 @@ it.instance(
 )
 
 it.instance(
+  "OPENAI_API_KEY with official OPENAI_BASE_URL beats historical ChatGPT OAuth",
+  Effect.gen(function* () {
+    const { requests } = yield* recordRequests
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      openai: { type: "oauth", refresh: "stale-rt", access: "stale-oauth-access", expires: Date.now() + 3_600_000 },
+    })
+    yield* set("OPENAI_BASE_URL", "https://api.openai.com/v1")
+    yield* set("OPENAI_API_KEY", "sk-env-openai-key")
+
+    const svc = yield* Provider.Service
+    const providers = yield* svc.list()
+    expect(providers[ProviderV2.ID.openai]?.models["gpt-4o"]).toBeDefined()
+
+    const model = yield* svc.getModel(ProviderV2.ID.openai, ModelV2.ID.make("gpt-5.4"))
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(requests.length).toBeGreaterThan(0)
+    expect(requests.some((r) => r.url.includes("chatgpt.com"))).toBe(false)
+    expect(requests.every((r) => r.url.startsWith("https://api.openai.com/v1/"))).toBe(true)
+    expect(requests.every((r) => r.authorization === "Bearer sk-env-openai-key")).toBe(true)
+  }),
+)
+
+it.instance(
+  "XAI_API_KEY with official xAI endpoint skips expired xAI OAuth refresh",
+  Effect.gen(function* () {
+    const { requests } = yield* recordRequests
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      xai: { type: "oauth", refresh: "stale-rt", access: "stale-oauth-access", expires: 0 },
+    })
+    yield* set("XAI_API_KEY", "xai-env-key")
+
+    const svc = yield* Provider.Service
+    const model = yield* svc.getModel(ProviderV2.ID.make("xai"), ModelV2.ID.make("grok-3"))
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(requests.length).toBeGreaterThan(0)
+    expect(requests.some((r) => r.url.includes("auth.x.ai"))).toBe(false)
+    expect(requests.every((r) => r.url.startsWith("https://api.x.ai/v1/"))).toBe(true)
+    expect(requests.every((r) => r.authorization === "Bearer xai-env-key")).toBe(true)
+  }),
+  {
+    config: {
+      provider: {
+        xai: {
+          options: { baseURL: "https://api.x.ai/v1" },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "gitlab per-model provider.api pointing at intranet routes direct_access and AI Gateway to intranet",
+  Effect.gen(function* () {
+    const urls: string[] = []
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+          urls.push(url)
+          if (url.includes("/direct_access")) {
+            return new Response(JSON.stringify({ token: "direct-access-token", headers: {} }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            })
+          }
+          return new Response(JSON.stringify({ error: { message: "stop" } }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          })
+        }) as typeof fetch),
+      ),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      gitlab: { type: "oauth", refresh: "stale-rt", access: "stale-at", expires: 1 },
+    })
+
+    const svc = yield* Provider.Service
+    const model = yield* svc.getModel(ProviderV2.ID.make("gitlab"), ModelV2.ID.make("duo-chat-haiku-4-5"))
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(urls.length).toBeGreaterThanOrEqual(2)
+    expect(urls.some((u) => u.includes("gitlab.com"))).toBe(false)
+    expect(urls.every((u) => u.startsWith("http://127.0.0.1:18432/"))).toBe(true)
+
+    const small = yield* svc.getSmallModel(ProviderV2.ID.make("gitlab"), ModelV2.ID.make("duo-chat-haiku-4-5"))
+    expect(small).toBeUndefined()
+  }),
+  {
+    config: {
+      model: "gitlab/duo-chat-haiku-4-5",
+      provider: {
+        gitlab: {
+          options: { apiKey: "intranet-gitlab-key" },
+          models: {
+            "duo-chat-haiku-4-5": {
+              provider: { api: "http://127.0.0.1:18432" },
+            },
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
   "gitlab intranet instanceUrl takes precedence over stale baseURL=https://gitlab.com and skips OAuth refresh",
   Effect.gen(function* () {
     const { requests } = yield* recordRequests

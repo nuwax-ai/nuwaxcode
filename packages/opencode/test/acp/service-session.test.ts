@@ -18,6 +18,7 @@ import { Effect } from "effect"
 import * as ACPService from "@/acp/service"
 import * as ACPError from "@/acp/error"
 import { UsageService } from "@/acp/usage"
+import { GlobalBus } from "@/bus/global"
 import type { Provider } from "@/provider/provider"
 
 const providerID = ProviderV2.ID.make("test")
@@ -2088,6 +2089,142 @@ describe("ACP service sessions", () => {
       if (prevBase === undefined) delete process.env.OPENAI_BASE_URL
       else process.env.OPENAI_BASE_URL = prevBase
     }
+  })
+
+  it("picks up reloaded server config on the same ACP connection for resumeSession, newSession, and open-session prompt", async () => {
+    const openaiID = ProviderV2.ID.openai
+    const oldModelID = ModelV2.ID.make("gpt-5.4")
+    const newModelID = ModelV2.ID.make("gpt-5.5")
+    let reloaded = false
+    const prompts: Array<{ model?: { providerID: string; modelID: string } }> = []
+    const service = ACPService.make({
+      sdk: {
+        config: {
+          providers: () =>
+            Promise.resolve({
+              data: {
+                providers: [
+                  {
+                    ...provider,
+                    id: openaiID,
+                    name: "OpenAI",
+                    options: {},
+                    models: {
+                      "gpt-5.4": {
+                        ...provider.models[modelID]!,
+                        id: oldModelID,
+                        providerID: openaiID,
+                        api: { id: oldModelID, url: "", npm: "@ai-sdk/openai" },
+                      },
+                      "gpt-5.5": {
+                        ...provider.models[modelID]!,
+                        id: newModelID,
+                        providerID: openaiID,
+                        api: {
+                          id: newModelID,
+                          url: reloaded ? "http://127.0.0.1:18432/v1" : "",
+                          npm: "@ai-sdk/openai",
+                        },
+                      },
+                    },
+                  },
+                ],
+                default: {},
+              },
+            }),
+          get: () =>
+            Promise.resolve({
+              data: reloaded
+                ? {
+                    model: "openai/gpt-5.5",
+                    provider: {
+                      openai: {
+                        models: { "gpt-5.5": { provider: { api: "http://127.0.0.1:18432/v1" } } },
+                      },
+                    },
+                  }
+                : { model: "openai/gpt-5.4" },
+            }),
+        },
+        app: {
+          agents: () => Promise.resolve({ data: [{ name: "build", mode: "primary", permission: [], options: {} }] }),
+          skills: () => Promise.resolve({ data: [] }),
+        },
+        command: {
+          list: () => Promise.resolve({ data: [] }),
+        },
+        session: {
+          create: () => Promise.resolve({ data: { id: reloaded ? "ses_after_reload" : "ses_before_reload" } }),
+          get: ({ sessionID }: { sessionID: string }) => Promise.resolve({ data: { id: sessionID } }),
+          list: () => Promise.resolve({ data: [] }),
+          messages: () =>
+            Promise.resolve({
+              data: [
+                {
+                  info: {
+                    role: "user",
+                    model: { providerID: "openai", modelID: "gpt-5.4" },
+                    agent: "build",
+                  },
+                  parts: [],
+                },
+              ],
+            }),
+          prompt: (input: { model?: { providerID: string; modelID: string } }) => {
+            prompts.push(input)
+            return Promise.resolve({
+              data: {
+                info: assistantInfo({ input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }),
+                parts: [],
+              },
+            })
+          },
+        },
+        mcp: {
+          add: () => Promise.resolve({ data: {} }),
+        },
+      } as unknown as OpencodeClient,
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    // Open initial session under public gpt-5.4 config (warms ACP directory snapshot cache)
+    const initial = await Effect.runPromise(service.newSession({ cwd: "/workspace", mcpServers: [] }))
+    expect(select(initial, "model")?.currentValue).toBe("openai/gpt-5.4")
+
+    // Switch server config to intranet gpt-5.5 WITHOUT emitting an event first: resumeSession must still refresh
+    reloaded = true
+    const resumed = await Effect.runPromise(
+      service.resumeSession({ cwd: "/workspace", sessionId: "ses_old_public", mcpServers: [] }),
+    )
+    expect(select(resumed, "model")?.currentValue).toBe("openai/gpt-5.5")
+    await Effect.runPromise(service.prompt({ sessionId: "ses_old_public", prompt: [{ type: "text", text: "hi" }] }))
+    expect(prompts[0]?.model).toEqual({ providerID: "openai", modelID: "gpt-5.5" })
+
+    // Also test server.instance.disposed invalidating cached snapshot for newSession and an already-open session
+    reloaded = false
+    GlobalBus.emit("event", {
+      directory: "/workspace",
+      payload: { type: "server.instance.disposed", properties: {} },
+    })
+    const open = await Effect.runPromise(service.newSession({ cwd: "/workspace", mcpServers: [] }))
+    expect(select(open, "model")?.currentValue).toBe("openai/gpt-5.4")
+
+    reloaded = true
+    GlobalBus.emit("event", {
+      directory: "/workspace",
+      payload: { type: "server.instance.disposed", properties: {} },
+    })
+    await Effect.runPromise(service.prompt({ sessionId: open.sessionId, prompt: [{ type: "text", text: "hi" }] }))
+    expect(prompts[1]?.model).toEqual({ providerID: "openai", modelID: "gpt-5.5" })
+
+    const created = await Effect.runPromise(service.newSession({ cwd: "/workspace", mcpServers: [] }))
+    expect(select(created, "model")?.currentValue).toBe("openai/gpt-5.5")
   })
 })
 

@@ -25,13 +25,19 @@ import {
 type Connection = Pick<AgentSideConnection, "sessionUpdate"> &
   Partial<Pick<AgentSideConnection, "requestPermission" | "writeTextFile">>
 type GlobalEventEnvelope = {
+  directory?: string
   payload?: Event
 }
 type GlobalEventStream = {
   stream: AsyncIterable<GlobalEventEnvelope>
 }
 
-export function start(input: { sdk: OpencodeClient; connection: Connection; session: ACPSession.Interface }) {
+export function start(input: {
+  sdk: OpencodeClient
+  connection: Connection
+  session: ACPSession.Interface
+  onDisposed?: (directory?: string) => void
+}) {
   const subscription = new Subscription(input)
   subscription.start()
   return subscription
@@ -51,6 +57,7 @@ export class Subscription {
       sdk: OpencodeClient
       connection: Connection
       session: ACPSession.Interface
+      onDisposed?: (directory?: string) => void
     },
   ) {
     this.permission = new ACPPermission.Handler(input)
@@ -72,8 +79,14 @@ export class Subscription {
     this.abort.abort()
   }
 
-  async handle(event: Event) {
+  async handle(event: Event, directory?: string) {
     switch (event.type) {
+      case "global.disposed":
+        this.input.onDisposed?.(undefined)
+        return
+      case "server.instance.disposed":
+        this.input.onDisposed?.(directory)
+        return
       case "permission.asked":
         this.permission.handle(event)
         return
@@ -127,15 +140,18 @@ export class Subscription {
   }
 
   private async run() {
+    let connected = false
     while (!this.abort.signal.aborted) {
       const events = (await this.input.sdk.global.event({
         signal: this.abort.signal,
       })) as GlobalEventStream
+      if (connected) this.input.onDisposed?.(undefined)
+      connected = true
 
       for await (const event of events.stream) {
         if (this.abort.signal.aborted) return
         if (!event.payload) continue
-        await this.handle(event.payload).catch(() => {})
+        await this.handle(event.payload, event.directory).catch(() => {})
       }
       if (!this.abort.signal.aborted) await new Promise((resolve) => setTimeout(resolve, 1000))
     }

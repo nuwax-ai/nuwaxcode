@@ -703,15 +703,24 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
 
       const auth = yield* dep.auth(input.id)
       const customEndpoint = isCustomEndpoint("gitlab", instanceUrl, auth)
+      const hasCustomModel = hasCustomModelEndpoint("gitlab", providerConfig, auth)
       const configuredApiKey =
         typeof providerConfig?.options?.apiKey === "string" && providerConfig.options.apiKey !== ""
           ? providerConfig.options.apiKey
           : undefined
       const authKey =
-        auth?.type === "oauth" ? (customEndpoint ? undefined : auth.access) : auth?.type === "api" ? auth.key : undefined
+        auth?.type === "oauth"
+          ? customEndpoint || hasCustomModel
+            ? undefined
+            : auth.access
+          : auth?.type === "api"
+            ? auth.key
+            : undefined
       const envToken = yield* dep.get("GITLAB_TOKEN")
       const apiKey = configuredApiKey ?? authKey
-      const token = configuredApiKey ?? (customEndpoint ? (envToken ?? authKey) : (authKey ?? envToken))
+      const token =
+        configuredApiKey ??
+        (auth?.type === "oauth" || customEndpoint || hasCustomModel ? (envToken ?? authKey) : (authKey ?? envToken))
 
       const directory = yield* InstanceState.directory
 
@@ -1267,7 +1276,6 @@ function officialOAuthOrigin(providerID: string, stored?: Auth.Info, fallbackApi
 function envBaseURL(providerID: string, envs: Record<string, string | undefined>): string | undefined {
   if (providerID === "openai") return envs["OPENAI_BASE_URL"] || undefined
   if (providerID === "anthropic") return envs["ANTHROPIC_BASE_URL"] || undefined
-  if (providerID === "xai") return envs["XAI_BASE_URL"] || undefined
   if (providerID === "gitlab") return envs["GITLAB_INSTANCE_URL"] || undefined
   return undefined
 }
@@ -1290,6 +1298,7 @@ function isCustomEndpoint(
 
 interface ConfiguredProvider {
   api?: string
+  env?: string[]
   options?: Record<string, unknown>
   models?: Record<string, { provider?: { api?: string } }>
 }
@@ -1371,7 +1380,11 @@ export function modelEndpointOrigin(
       : undefined
   const url =
     ref.providerID === "gitlab"
-      ? aiGatewayUrl || instanceUrl || baseURL || model.api.url || envBaseURL("gitlab", envs)
+      ? model.api.url
+        ? aiGatewayUrl && aiGatewayUrl !== instanceUrl
+          ? aiGatewayUrl
+          : model.api.url
+        : aiGatewayUrl || instanceUrl || baseURL || envBaseURL("gitlab", envs)
       : baseURL || model.api.url || aiGatewayUrl || instanceUrl || envBaseURL(ref.providerID, envs)
   const expanded = url?.replace(/\$\{([^}]+)\}/g, (item, key) => envs[String(key)] ?? item)
   return endpointOrigin(expanded)
@@ -1388,16 +1401,13 @@ function hasCustomModelEndpoint(
   )
 }
 
-function resolveModelBaseURL(
+function expandEndpointTemplate(
+  url: string,
   model: Model,
   options: Record<string, unknown>,
   varsLoaders: Record<string, CustomVarsLoader>,
   envs: Record<string, string | undefined>,
-): string | undefined {
-  let url =
-    typeof options["baseURL"] === "string" && options["baseURL"] !== "" ? options["baseURL"] : model.api.url
-  if (!url) return undefined
-
+): string {
   const loader = varsLoaders[model.providerID]
   if (loader) {
     const vars = loader(options)
@@ -1405,12 +1415,19 @@ function resolveModelBaseURL(
       url = url.replaceAll("${" + key + "}", value)
     }
   }
+  return url.replace(/\$\{([^}]+)\}/g, (item, key) => envs[String(key)] ?? item)
+}
 
-  url = url.replace(/\$\{([^}]+)\}/g, (item, key) => {
-    const val = envs[String(key)]
-    return val ?? item
-  })
-  return url
+function resolveModelBaseURL(
+  model: Model,
+  options: Record<string, unknown>,
+  varsLoaders: Record<string, CustomVarsLoader>,
+  envs: Record<string, string | undefined>,
+): string | undefined {
+  const url =
+    typeof options["baseURL"] === "string" && options["baseURL"] !== "" ? options["baseURL"] : model.api.url
+  if (!url) return undefined
+  return expandEndpointTemplate(url, model, options, varsLoaders, envs)
 }
 
 function resolveModelEndpoint(
@@ -1424,6 +1441,12 @@ function resolveModelEndpoint(
   const instanceUrl =
     typeof options["instanceUrl"] === "string" && options["instanceUrl"] !== "" ? options["instanceUrl"] : undefined
   if (model.providerID === "gitlab") {
+    const modelUrl = model.api.url
+      ? expandEndpointTemplate(model.api.url, model, options, varsLoaders, envs)
+      : undefined
+    if (modelUrl) {
+      return aiGatewayUrl && aiGatewayUrl !== instanceUrl ? aiGatewayUrl : modelUrl
+    }
     return (
       aiGatewayUrl ||
       instanceUrl ||
@@ -1657,6 +1680,14 @@ export const layer = Layer.effect(
         }
 
         const envs = yield* env.all()
+        // nuwaxcode reuses OPENCODE_API_KEY for openai-compatible; require explicit provider config for opencode.ai.
+        const explicitOnly = new Set(["opencode", "opencode-go"])
+        const hasConfiguredOrEnvApiKey = (providerID: ProviderV2.ID, cfgProvider?: ConfiguredProvider) => {
+          if (hasExplicitProviderApiKey(cfgProvider)) return true
+          if (explicitOnly.has(providerID) && !cfgProvider) return false
+          const envKeys = cfgProvider?.env ?? database[providerID]?.env ?? []
+          return envKeys.some((item) => Boolean(envs[item]))
+        }
         const configuredProviders = new Set<string>([
           ...Object.keys(cfg.provider ?? {}),
           ...(cfg.model ? [parseModel(cfg.model).providerID] : []),
@@ -1668,7 +1699,7 @@ export const layer = Layer.effect(
         const allowRemoteDiscovery = (providerID: ProviderV2.ID, stored?: Auth.Info) => {
           if (!configuredProviders.has(providerID)) return false
           const cfgProvider = cfg.provider?.[providerID]
-          if (stored?.type === "oauth" && hasExplicitProviderApiKey(cfgProvider)) return false
+          if (stored?.type === "oauth" && hasConfiguredOrEnvApiKey(providerID, cfgProvider)) return false
           if (isCustomEndpoint(providerID, providerConfiguredEndpoint(cfgProvider, providerID, envs), stored))
             return false
           if (hasCustomModelEndpoint(providerID, cfgProvider, stored)) return false
@@ -1690,7 +1721,7 @@ export const layer = Layer.effect(
           // OpenAI's Codex models hook is local-only filtering; all other provider.models hooks can hit remote APIs.
           if (providerID === ProviderV2.ID.openai) {
             const cfgProvider = cfg.provider?.[providerID]
-            if (hasExplicitProviderApiKey(cfgProvider)) continue
+            if (hasConfiguredOrEnvApiKey(providerID, cfgProvider)) continue
             if (isCustomEndpoint(providerID, providerConfiguredEndpoint(cfgProvider, providerID, envs), pluginAuth))
               continue
             if (hasCustomModelEndpoint(providerID, cfgProvider, pluginAuth)) continue
@@ -1814,8 +1845,6 @@ export const layer = Layer.effect(
           database[providerID] = parsed
         }
 
-        // nuwaxcode reuses OPENCODE_API_KEY for openai-compatible; require explicit provider config for opencode.ai.
-        const explicitOnly = new Set(["opencode", "opencode-go"])
         // load env
         for (const [id, provider] of Object.entries(database)) {
           const providerID = ProviderV2.ID.make(id)
@@ -1863,8 +1892,8 @@ export const layer = Layer.effect(
           if (!stored) continue
           if (!plugin.auth.loader) continue
           const cfgProvider = cfg.provider?.[providerID]
-          // Explicit provider.options.apiKey selects API-key auth over historical OAuth plugins.
-          if (stored.type === "oauth" && hasExplicitProviderApiKey(cfgProvider)) continue
+          // Explicit provider.options.apiKey or env API key selects API-key auth over historical OAuth plugins.
+          if (stored.type === "oauth" && hasConfiguredOrEnvApiKey(providerID, cfgProvider)) continue
           // GitLab's auth plugin refreshes OAuth tokens eagerly inside loader(); skip when not active.
           if (providerID === "gitlab" && stored.type === "oauth" && !allowRemoteDiscovery(providerID, stored)) continue
           const configuredEndpoint = providerConfiguredEndpoint(cfgProvider, providerID, envs)
@@ -2022,6 +2051,19 @@ export const layer = Layer.effect(
 
         if (model.api.npm.includes("@ai-sdk/openai-compatible") && options["includeUsage"] !== false) {
           options["includeUsage"] = true
+        }
+
+        if (model.providerID === "gitlab" && model.api.url) {
+          const modelUrl = expandEndpointTemplate(model.api.url, model, options, s.varsLoaders, envs)
+          const prevInstanceUrl = options["instanceUrl"]
+          options["instanceUrl"] = modelUrl
+          if (!options["aiGatewayUrl"] || options["aiGatewayUrl"] === prevInstanceUrl) {
+            if (endpointOrigin(modelUrl) !== "https://gitlab.com") {
+              options["aiGatewayUrl"] = modelUrl
+            } else {
+              delete options["aiGatewayUrl"]
+            }
+          }
         }
 
         const baseURL = resolveModelBaseURL(model, options, s.varsLoaders, envs)

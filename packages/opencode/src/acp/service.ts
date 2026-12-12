@@ -83,8 +83,12 @@ export function make(input: {
   const directoryService = input.directory ?? makeDirectoryService(input.sdk)
   const registeredMcp = new Map<string, Set<string>>()
   const sessionSnapshots = new Map<string, Directory.Snapshot>()
+  const invalidateDirectory = (directory?: string) => {
+    const effect = directoryService.invalidate?.(directory)
+    if (effect) Effect.runSync(effect)
+  }
   const events = input.connection
-    ? ACPEvent.start({ sdk: input.sdk, connection: input.connection, session })
+    ? ACPEvent.start({ sdk: input.sdk, connection: input.connection, session, onDisposed: invalidateDirectory })
     : undefined
   if (events) input.eventSubscription?.(events)
 
@@ -164,9 +168,14 @@ export function make(input: {
     return snapshot
   })
 
+  const refreshDirectorySnapshot = Effect.fn("ACP.refreshDirectorySnapshot")(function* (cwd: string) {
+    const started = performance.now()
+    const snapshot = yield* directoryService.refresh(cwd)
+    ACPProfile.duration("acp.directory.snapshot", started)
+    return snapshot
+  })
+
   const configSnapshot = Effect.fn("ACP.configSnapshot")(function* (state: ACPSession.Info) {
-    const snapshot = sessionSnapshots.get(state.id)
-    if (snapshot) return snapshot
     const loaded = yield* directorySnapshot(state.cwd)
     sessionSnapshots.set(state.id, loaded)
     return loaded
@@ -228,7 +237,7 @@ export function make(input: {
   })
 
   const loadSession = Effect.fn("ACP.loadSession")(function* (params: LoadSessionRequest) {
-    const snapshot = yield* directorySnapshot(params.cwd)
+    const snapshot = yield* refreshDirectorySnapshot(params.cwd)
     yield* request(
       () => input.sdk.session.get({ directory: params.cwd, sessionID: params.sessionId }, { throwOnError: true }),
       "session",
@@ -310,7 +319,7 @@ export function make(input: {
   })
 
   const resumeSession = Effect.fn("ACP.resumeSession")(function* (params: ResumeSessionRequest) {
-    const snapshot = yield* directorySnapshot(params.cwd)
+    const snapshot = yield* refreshDirectorySnapshot(params.cwd)
     yield* request(
       () => input.sdk.session.get({ directory: params.cwd, sessionID: params.sessionId }, { throwOnError: true }),
       "session",
@@ -376,7 +385,7 @@ export function make(input: {
   })
 
   const forkSession = Effect.fn("ACP.forkSession")(function* (params: ForkSessionRequest) {
-    const snapshot = yield* directorySnapshot(params.cwd)
+    const snapshot = yield* refreshDirectorySnapshot(params.cwd)
     const forked = yield* request(
       () =>
         input.sdk.session.fork(
@@ -519,7 +528,15 @@ export function make(input: {
     prompt: Effect.fn("ACP.prompt")(function* (params: PromptRequest) {
       const current = yield* session.get(params.sessionId)
       const snapshot = yield* directorySnapshot(current.cwd)
-      const { model: selected, fellBack } = resolveActiveModel(current.model, snapshot)
+      const previousSnapshot = sessionSnapshots.get(current.id)
+      const configChanged =
+        previousSnapshot !== undefined &&
+        previousSnapshot !== snapshot &&
+        snapshotConfigChanged(previousSnapshot, snapshot, current.model)
+      const { model: selected, fellBack } = configChanged
+        ? resolveRestoredModel(current.model, snapshot)
+        : resolveActiveModel(current.model, snapshot)
+      if (previousSnapshot !== snapshot) sessionSnapshots.set(current.id, snapshot)
       if (!current.model || fellBack) {
         // 首次或旧引用失效（切模型重建）：把 session 引用切到当前生效模型，
         // 后续 prompt 不再走回退分支
@@ -901,6 +918,28 @@ function sameModel(
   b: { providerID: ProviderV2.ID; modelID: ModelV2.ID } | undefined,
 ) {
   return Boolean(a && b && a.providerID === b.providerID && a.modelID === b.modelID)
+}
+
+function snapshotConfigSignature(snapshot: Directory.Snapshot): string {
+  return JSON.stringify({
+    configuredModel: snapshot.configuredModel ?? null,
+    configuredProviders: snapshot.configuredProviders ?? null,
+    customEndpointModels: snapshot.customEndpointModels ?? null,
+    defaultModel: snapshot.defaultModel ?? null,
+  })
+}
+
+function snapshotConfigChanged(
+  prev: Directory.Snapshot,
+  next: Directory.Snapshot,
+  activeModel: Directory.DefaultModel | undefined,
+): boolean {
+  if (snapshotConfigSignature(prev) !== snapshotConfigSignature(next)) return true
+  if (!activeModel) return false
+  return (
+    Provider.modelEndpointOrigin(prev.providers, activeModel) !==
+    Provider.modelEndpointOrigin(next.providers, activeModel)
+  )
 }
 
 /**
