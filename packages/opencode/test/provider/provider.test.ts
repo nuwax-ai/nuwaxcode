@@ -529,6 +529,30 @@ it.instance(
 )
 
 it.instance(
+  "getSmallModel resolves GitLab small model when separate intranet aiGatewayUrl is configured",
+  Effect.gen(function* () {
+    yield* set("GITLAB_TOKEN", "intranet-gitlab-token")
+    const small = yield* Provider.use.getSmallModel(ProviderV2.ID.make("gitlab"))
+    expect(small?.id).toBe(ModelV2.ID.make("claude-haiku-4-5"))
+  }),
+  {
+    config: {
+      provider: {
+        gitlab: {
+          models: {
+            "claude-haiku-4-5": { name: "GitLab Haiku" },
+          },
+          options: {
+            instanceUrl: "http://127.0.0.1:18432",
+            aiGatewayUrl: "http://127.0.0.1:18433",
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
   "stored Copilot login does not query api.githubcopilot.com in mixed custom-endpoint model configs",
   Effect.gen(function* () {
     const { urls } = yield* recordFetch
@@ -597,6 +621,128 @@ it.instance(
     expect(requests.length).toBeGreaterThan(0)
     expect(requests.every((r) => r.url.startsWith("http://127.0.0.1:18432/v1/"))).toBe(true)
     expect(requests.every((r) => r.authorization === "Bearer intranet-openai-key")).toBe(true)
+  }),
+)
+
+it.instance(
+  "explicit provider.openai.options.apiKey uses OpenAI API instead of historical ChatGPT OAuth",
+  Effect.gen(function* () {
+    const { requests } = yield* recordRequests
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      openai: { type: "oauth", refresh: "stale-rt", access: "stale-oauth-access", expires: Date.now() + 3_600_000 },
+    })
+
+    const svc = yield* Provider.Service
+    const providers = yield* svc.list()
+    expect(providers[ProviderV2.ID.openai]?.models["gpt-4o"]).toBeDefined()
+
+    const model = yield* svc.getModel(ProviderV2.ID.openai, ModelV2.ID.make("gpt-5.4"))
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(requests.length).toBeGreaterThan(0)
+    expect(requests.some((r) => r.url.includes("chatgpt.com"))).toBe(false)
+    expect(requests.every((r) => r.url.startsWith("https://api.openai.com/v1/"))).toBe(true)
+    expect(requests.every((r) => r.authorization === "Bearer sk-explicit-openai-key")).toBe(true)
+  }),
+  {
+    config: {
+      model: "openai/gpt-5.4",
+      provider: {
+        openai: {
+          options: {
+            baseURL: "https://api.openai.com/v1",
+            apiKey: "sk-explicit-openai-key",
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "gitlab intranet instanceUrl takes precedence over stale baseURL=https://gitlab.com and skips OAuth refresh",
+  Effect.gen(function* () {
+    const { requests } = yield* recordRequests
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      gitlab: { type: "oauth", refresh: "stale-rt", access: "stale-at", expires: 1 },
+    })
+
+    const providers = yield* list
+    const gitlab = providers[ProviderV2.ID.make("gitlab")]
+
+    expect(requests).toEqual([])
+    expect(gitlab).toBeDefined()
+    expect(gitlab.options.instanceUrl).toBe("http://127.0.0.1:18432")
+    expect(gitlab.options.aiGatewayUrl).toBe("http://127.0.0.1:18432")
+    expect(gitlab.options.apiKey).toBe("intranet-gitlab-key")
+  }),
+  {
+    config: {
+      provider: {
+        gitlab: {
+          options: {
+            instanceUrl: "http://127.0.0.1:18432",
+            baseURL: "https://gitlab.com",
+            apiKey: "intranet-gitlab-key",
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "OPENAI_BASE_URL + OPENAI_API_KEY keeps env source and env key when stale auth.json api key exists",
+  Effect.gen(function* () {
+    const { requests } = yield* recordRequests
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      openai: { type: "api", key: "old-public-openai-key" },
+    })
+    yield* set("OPENAI_BASE_URL", "http://127.0.0.1:18432/v1")
+    yield* set("OPENAI_API_KEY", "intranet-openai-key")
+
+    const svc = yield* Provider.Service
+    const providers = yield* svc.list()
+    expect(providers[ProviderV2.ID.openai]?.source).toBe("env")
+
+    const def = yield* svc.defaultModel()
+    expect(def.providerID).toBe(ProviderV2.ID.openai)
+
+    const model = yield* svc.getModel(ProviderV2.ID.openai, ModelV2.ID.make("gpt-5.4"))
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(requests.length).toBeGreaterThan(0)
+    expect(requests.every((r) => r.url.startsWith("http://127.0.0.1:18432/v1/"))).toBe(true)
+    expect(requests.every((r) => r.authorization === "Bearer intranet-openai-key")).toBe(true)
+  }),
+)
+
+it.instance(
+  "ANTHROPIC_BASE_URL + ANTHROPIC_API_KEY keeps env source and env key when stale auth.json api key exists",
+  Effect.gen(function* () {
+    const { requests } = yield* recordRequests
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      anthropic: { type: "api", key: "old-public-anthropic-key" },
+    })
+    yield* set("ANTHROPIC_BASE_URL", "http://127.0.0.1:18432/v1")
+    yield* set("ANTHROPIC_API_KEY", "intranet-anthropic-key")
+
+    const svc = yield* Provider.Service
+    const providers = yield* svc.list()
+    expect(providers[ProviderV2.ID.anthropic]?.source).toBe("env")
+    expect(providers[ProviderV2.ID.anthropic]?.key).toBe("intranet-anthropic-key")
+
+    const def = yield* svc.defaultModel()
+    expect(def.providerID).toBe(ProviderV2.ID.anthropic)
+
+    const model = yield* svc.getModel(ProviderV2.ID.anthropic, ModelV2.ID.make("claude-sonnet-4-5"))
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(requests.length).toBeGreaterThan(0)
+    expect(requests.every((r) => r.url.startsWith("http://127.0.0.1:18432/v1/"))).toBe(true)
   }),
 )
 

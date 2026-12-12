@@ -356,6 +356,11 @@ function waitForOAuthCallback(pkce: PkceCodes, state: string): Promise<TokenResp
   })
 }
 
+function hasExplicitApiKey(provider?: { options?: Record<string, unknown> }): boolean {
+  const apiKey = provider?.options?.apiKey
+  return typeof apiKey === "string" && apiKey !== ""
+}
+
 export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPluginOptions = {}): Promise<Hooks> {
   const issuer = options.issuer ?? ISSUER
   const codexApiEndpoint = options.codexApiEndpoint ?? CODEX_API_ENDPOINT
@@ -374,7 +379,8 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
     provider: {
       id: "openai",
       async models(provider, ctx) {
-        if (ctx.auth?.type !== "oauth" || isCustomBaseURL(provider)) return provider.models
+        if (ctx.auth?.type !== "oauth" || isCustomBaseURL(provider) || hasExplicitApiKey(provider))
+          return provider.models
 
         return Object.fromEntries(
           Object.entries(provider.models)
@@ -407,8 +413,8 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
     auth: {
       provider: "openai",
       async loader(getAuth, provider) {
-        // Skip OAuth dummy key, Codex transport, and WebSockets when config points OpenAI at another host.
-        if (isCustomBaseURL(provider)) return {}
+        // Skip OAuth dummy key, Codex transport, and WebSockets when config points OpenAI at another host or explicit apiKey.
+        if (isCustomBaseURL(provider) || hasExplicitApiKey(provider)) return {}
         const auth = await getAuth()
         const websocketFetch = options.experimentalWebSockets
           ? OpenAIWebSocketPool.createWebSocketFetch({ httpFetch: fetch })

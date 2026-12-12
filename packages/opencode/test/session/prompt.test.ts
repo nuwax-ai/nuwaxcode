@@ -892,6 +892,54 @@ noLLMServer.instance(
   { config: cfg },
 )
 
+noLLMServer.instance(
+  "prompt without model skips historical model whose provider is disabled via disabled_providers",
+  () =>
+    Effect.gen(function* () {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const session = yield* sessions.create({ title: "Disabled provider fallback" })
+      yield* sessions.updateMessage({
+        id: MessageID.ascending(),
+        sessionID: session.id,
+        role: "user",
+        time: { created: Date.now() },
+        agent: "build",
+        model: { providerID: ProviderV2.ID.openai, modelID: ModelV2.ID.make("gpt-5.4") },
+      })
+
+      const created = yield* prompt.prompt({
+        sessionID: session.id,
+        agent: "build",
+        noReply: true,
+        parts: [{ type: "text", text: "follow-up" }],
+      })
+
+      expect(created.info.role).toBe("user")
+      if (created.info.role === "user") {
+        expect(String(created.info.model.providerID)).toBe("intranet")
+        expect(String(created.info.model.modelID)).toBe("test-model")
+      }
+    }),
+  {
+    config: {
+      disabled_providers: ["openai"],
+      provider: {
+        openai: {
+          options: { apiKey: "disabled-key" },
+        },
+        intranet: {
+          name: "Intranet",
+          npm: "@ai-sdk/openai-compatible",
+          env: [],
+          models: { "test-model": { name: "Test Model", tool_call: true, limit: { context: 128000, output: 4096 } } },
+          options: { apiKey: "intranet-key", baseURL: "http://127.0.0.1:18432/v1" },
+        },
+      },
+    },
+  },
+)
+
 it.instance(
   "running subtask preserves metadata after tool-call transition",
   () =>

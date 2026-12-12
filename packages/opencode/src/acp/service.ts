@@ -903,35 +903,6 @@ function sameModel(
   return Boolean(a && b && a.providerID === b.providerID && a.modelID === b.modelID)
 }
 
-function endpointOrigin(endpoint: string | undefined): string {
-  if (!endpoint) return ""
-  try {
-    return new URL(endpoint).origin
-  } catch {
-    return endpoint
-  }
-}
-
-function modelEndpointOrigin(snapshot: Directory.Snapshot, ref: Directory.DefaultModel): string | undefined {
-  const provider = snapshot.providers[ref.providerID]
-  const model = provider?.models[ref.modelID]
-  if (!provider || !model) return undefined
-  const baseURL =
-    typeof provider.options?.baseURL === "string" && provider.options.baseURL !== ""
-      ? provider.options.baseURL
-      : undefined
-  const url =
-    baseURL ||
-    model.api.url ||
-    (typeof provider.options?.aiGatewayUrl === "string" && provider.options.aiGatewayUrl !== ""
-      ? provider.options.aiGatewayUrl
-      : undefined) ||
-    (typeof provider.options?.instanceUrl === "string" && provider.options.instanceUrl !== ""
-      ? provider.options.instanceUrl
-      : undefined)
-  return endpointOrigin(url)
-}
-
 /**
  * 恢复历史会话（load/resume/fork）时解析模型引用：仅允许沿用已授权提供方且与配置默认模型
  * 同端点来源的模型，否则回退当前默认模型，防止历史会话向公网发送请求。
@@ -956,8 +927,8 @@ function resolveRestoredModel(
     return { model: selectDefaultModel(snapshot), fellBack: true }
   }
   if (snapshot.configuredModel && !sameModel(ref, snapshot.configuredModel)) {
-    const refOrigin = modelEndpointOrigin(snapshot, ref)
-    const configuredOrigin = modelEndpointOrigin(snapshot, snapshot.configuredModel)
+    const refOrigin = Provider.modelEndpointOrigin(snapshot.providers, ref)
+    const configuredOrigin = Provider.modelEndpointOrigin(snapshot.providers, snapshot.configuredModel)
     if (
       ref.providerID !== snapshot.configuredModel.providerID ||
       refOrigin === undefined ||

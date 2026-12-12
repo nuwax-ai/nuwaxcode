@@ -614,16 +614,31 @@ export const layer = Layer.effect(
 
     const currentModel = Effect.fnUntraced(function* (sessionID: SessionID) {
       const cfg = yield* config.get()
+      const configuredModel = cfg.model ? Provider.parseModel(cfg.model) : undefined
       const declared = new Set<string>([
         ...Object.keys(cfg.provider ?? {}),
         ...(cfg.enabled_providers ?? []),
-        ...(cfg.model ? [Provider.parseModel(cfg.model).providerID] : []),
+        ...(configuredModel ? [configuredModel.providerID] : []),
       ])
+      const customModels = Provider.customEndpointModelsFromConfig(cfg.provider)
       const providers = yield* provider.list()
-      const allowedRef = (providerID: ProviderV2.ID) => {
-        if (declared.size > 0) return declared.has(providerID)
+      const allowedRef = (providerID: ProviderV2.ID, modelID: ModelV2.ID) => {
         const info = providers[providerID]
-        return Boolean(info && (info.source === "config" || info.source === "env"))
+        if (!info || !info.models[modelID]) return false
+        if (declared.size > 0) {
+          if (!declared.has(providerID)) return false
+        } else if (info.source !== "config" && info.source !== "env") {
+          return false
+        }
+        const restricted = customModels[providerID]
+        if (restricted && !restricted.includes(modelID)) return false
+        if (configuredModel && (providerID !== configuredModel.providerID || modelID !== configuredModel.modelID)) {
+          if (providerID !== configuredModel.providerID) return false
+          const refOrigin = Provider.modelEndpointOrigin(providers, { providerID, modelID })
+          const cfgOrigin = Provider.modelEndpointOrigin(providers, configuredModel)
+          if (refOrigin === undefined || cfgOrigin === undefined || refOrigin !== cfgOrigin) return false
+        }
+        return true
       }
       const current = yield* db
         .select({ model: SessionTable.model })
@@ -633,10 +648,11 @@ export const layer = Layer.effect(
         .pipe(Effect.orDie)
       if (current?.model) {
         const providerID = ProviderV2.ID.make(current.model.providerID)
-        if (allowedRef(providerID)) {
+        const modelID = ModelV2.ID.make(current.model.id)
+        if (allowedRef(providerID, modelID)) {
           return {
             providerID,
-            modelID: ModelV2.ID.make(current.model.id),
+            modelID,
             ...(current.model.variant && current.model.variant !== "default" ? { variant: current.model.variant } : {}),
           }
         }
@@ -644,7 +660,11 @@ export const layer = Layer.effect(
       const match = yield* sessions
         .findMessage(sessionID, (m) => m.info.role === "user" && !!m.info.model)
         .pipe(Effect.orDie)
-      if (Option.isSome(match) && match.value.info.role === "user" && allowedRef(match.value.info.model.providerID)) {
+      if (
+        Option.isSome(match) &&
+        match.value.info.role === "user" &&
+        allowedRef(match.value.info.model.providerID, match.value.info.model.modelID)
+      ) {
         return match.value.info.model
       }
       return yield* provider.defaultModel().pipe(Effect.orDie)

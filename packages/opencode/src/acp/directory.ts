@@ -43,29 +43,7 @@ export type Snapshot = {
   readonly customEndpointModels?: Readonly<Record<string, readonly string[]>>
 }
 
-type ProviderConfigLike = {
-  api?: string
-  options?: Record<string, unknown>
-  models?: Record<string, { provider?: { api?: string } }>
-}
-
-export function customEndpointModelsFromConfig(
-  providers?: Record<string, ProviderConfigLike>,
-): Record<string, string[]> {
-  const result: Record<string, string[]> = {}
-  for (const [id, cfg] of Object.entries(providers ?? {})) {
-    const hasProviderEndpoint =
-      (typeof cfg?.options?.baseURL === "string" && cfg.options.baseURL !== "") ||
-      (typeof cfg?.options?.instanceUrl === "string" && cfg.options.instanceUrl !== "") ||
-      (typeof cfg?.api === "string" && cfg.api !== "")
-    if (hasProviderEndpoint) continue
-    const models = Object.entries(cfg?.models ?? {})
-      .filter(([, model]) => typeof model?.provider?.api === "string" && model.provider.api !== "")
-      .map(([modelID]) => modelID)
-    if (models.length > 0) result[id] = models
-  }
-  return result
-}
+export const customEndpointModelsFromConfig = Provider.customEndpointModelsFromConfig
 
 export interface LoaderInterface {
   readonly load: (directory: string) => Effect.Effect<Snapshot, ACPError.Error>

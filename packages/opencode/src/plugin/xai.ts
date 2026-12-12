@@ -574,13 +574,18 @@ interface RefreshResult {
   expires: number
 }
 
+function hasExplicitApiKey(provider?: { options?: Record<string, unknown> }): boolean {
+  const apiKey = provider?.options?.apiKey
+  return typeof apiKey === "string" && apiKey !== ""
+}
+
 export async function XaiAuthPlugin(input: PluginInput, options: XaiAuthPluginOptions = {}): Promise<Hooks> {
   return {
     auth: {
       provider: "xai",
       async loader(getAuth, provider) {
         const auth = await getAuth()
-        if (auth.type !== "oauth" || isCustomBaseURL(provider)) return {}
+        if (auth.type !== "oauth" || isCustomBaseURL(provider) || hasExplicitApiKey(provider)) return {}
 
         // Single-flight refresh: collapse concurrent fetches from this loaded
         // provider onto one HTTP call so we don't replay a rotating refresh_token.

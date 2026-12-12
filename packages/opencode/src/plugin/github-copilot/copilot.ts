@@ -63,6 +63,11 @@ function fix(model: Model, url: string): Model {
   }
 }
 
+function hasExplicitApiKey(provider?: { options?: Record<string, unknown> }): boolean {
+  const apiKey = provider?.options?.apiKey
+  return typeof apiKey === "string" && apiKey !== ""
+}
+
 export async function CopilotAuthPlugin(input: PluginInput): Promise<Hooks> {
   const sdk = input.client
   let models: Record<string, Model> = {}
@@ -71,7 +76,7 @@ export async function CopilotAuthPlugin(input: PluginInput): Promise<Hooks> {
       id: "github-copilot",
       async models(provider, ctx) {
         const enterpriseUrl = ctx.auth?.type === "oauth" ? ctx.auth.enterpriseUrl : undefined
-        if (isCustomBaseURL(provider, enterpriseUrl)) {
+        if (isCustomBaseURL(provider, enterpriseUrl) || hasExplicitApiKey(provider)) {
           models = {}
           return provider.models
         }
@@ -109,7 +114,8 @@ export async function CopilotAuthPlugin(input: PluginInput): Promise<Hooks> {
       provider: "github-copilot",
       async loader(getAuth, provider) {
         const info = await getAuth()
-        if (!info || info.type !== "oauth" || isCustomBaseURL(provider, info.enterpriseUrl)) return {}
+        if (!info || info.type !== "oauth" || isCustomBaseURL(provider, info.enterpriseUrl) || hasExplicitApiKey(provider))
+          return {}
 
         return {
           apiKey: "",
