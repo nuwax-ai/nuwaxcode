@@ -4,6 +4,7 @@ import { Command } from "@/command"
 import { Config } from "@/config/config"
 import { InstanceRef } from "@/effect/instance-ref"
 import { InstanceStore } from "@/project/instance-store"
+import { FSUtil } from "@opencode-ai/core/fs-util"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
 import { Provider } from "@/provider/provider"
@@ -175,6 +176,10 @@ let busGlobalEpoch = 0
 const busDirEpochs = new Map<string, number>()
 let busListenerAttached = false
 
+function normalizeDirectoryKey(directory: string): string {
+  return FSUtil.resolve(directory)
+}
+
 function ensureGlobalBusListener() {
   if (busListenerAttached) return
   busListenerAttached = true
@@ -186,7 +191,8 @@ function ensureGlobalBusListener() {
       if (!event.directory) {
         busGlobalEpoch++
       } else {
-        busDirEpochs.set(event.directory, Math.max(busGlobalEpoch, busDirEpochs.get(event.directory) ?? 0) + 1)
+        const key = normalizeDirectoryKey(event.directory)
+        busDirEpochs.set(key, (busDirEpochs.get(key) ?? 0) + 1)
       }
     }
   })
@@ -201,37 +207,39 @@ export const layer = Layer.effect(
     const snapshots = yield* SynchronizedRef.make(new Map<string, Entry>())
     let localGlobalEpoch = 0
     const localDirEpochs = new Map<string, number>()
-    const currentEpoch = (directory: string) =>
-      `${Math.max(busGlobalEpoch, busDirEpochs.get(directory) ?? 0)}:${Math.max(localGlobalEpoch, localDirEpochs.get(directory) ?? 0)}`
+    const currentEpoch = (key: string) =>
+      `${busGlobalEpoch}:${busDirEpochs.get(key) ?? 0}:${localGlobalEpoch}:${localDirEpochs.get(key) ?? 0}`
     const markInvalidated = (directory?: string) => {
       if (!directory) {
         localGlobalEpoch++
         return
       }
-      localDirEpochs.set(directory, Math.max(localGlobalEpoch, localDirEpochs.get(directory) ?? 0) + 1)
+      const key = normalizeDirectoryKey(directory)
+      localDirEpochs.set(key, (localDirEpochs.get(key) ?? 0) + 1)
     }
 
     const cached = Effect.fnUntraced(function* (directory: string) {
+      const key = normalizeDirectoryKey(directory)
       return yield* SynchronizedRef.modifyEffect(
         snapshots,
         Effect.fnUntraced(function* (items) {
-          const epoch = currentEpoch(directory)
-          const current = items.get(directory)
+          const epoch = currentEpoch(key)
+          const current = items.get(key)
           if (current && current.epoch === epoch) return [current.effect, items] as const
           const next = yield* Effect.cached(
             loader.load(directory).pipe(
               Effect.tapError(() =>
                 SynchronizedRef.update(snapshots, (state) => {
-                  const entry = state.get(directory)
+                  const entry = state.get(key)
                   if (!entry || entry.epoch !== epoch) return state
                   const updated = new Map(state)
-                  updated.delete(directory)
+                  updated.delete(key)
                   return updated
                 }),
               ),
             ),
           )
-          return [next, new Map(items).set(directory, { epoch, effect: next })] as const
+          return [next, new Map(items).set(key, { epoch, effect: next })] as const
         }),
       )
     })
@@ -241,24 +249,25 @@ export const layer = Layer.effect(
     })
 
     const refresh = Effect.fn("ACPDirectory.refresh")(function* (directory: string) {
+      const key = normalizeDirectoryKey(directory)
       return yield* SynchronizedRef.modifyEffect(
         snapshots,
         Effect.fnUntraced(function* (items) {
-          const epoch = currentEpoch(directory)
+          const epoch = currentEpoch(key)
           const next = yield* Effect.cached(
             loader.load(directory).pipe(
               Effect.tapError(() =>
                 SynchronizedRef.update(snapshots, (state) => {
-                  const entry = state.get(directory)
+                  const entry = state.get(key)
                   if (!entry || entry.epoch !== epoch) return state
                   const updated = new Map(state)
-                  updated.delete(directory)
+                  updated.delete(key)
                   return updated
                 }),
               ),
             ),
           )
-          return [next, new Map(items).set(directory, { epoch, effect: next })] as const
+          return [next, new Map(items).set(key, { epoch, effect: next })] as const
         }),
       ).pipe(Effect.flatten)
     })
@@ -267,9 +276,10 @@ export const layer = Layer.effect(
       markInvalidated(directory)
       yield* SynchronizedRef.update(snapshots, (items) => {
         if (!directory) return new Map()
-        if (!items.has(directory)) return items
+        const key = normalizeDirectoryKey(directory)
+        if (!items.has(key)) return items
         const next = new Map(items)
-        next.delete(directory)
+        next.delete(key)
         return next
       })
     })

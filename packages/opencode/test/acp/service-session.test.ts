@@ -2226,6 +2226,148 @@ describe("ACP service sessions", () => {
     const created = await Effect.runPromise(service.newSession({ cwd: "/workspace", mcpServers: [] }))
     expect(select(created, "model")?.currentValue).toBe("openai/gpt-5.5")
   })
+
+  it("reconciles open session model when switching mode after reload and normalizes trailing-slash cwd", async () => {
+    const openaiID = ProviderV2.ID.openai
+    const oldModelID = ModelV2.ID.make("gpt-5.4")
+    const newModelID = ModelV2.ID.make("gpt-5.5")
+    let reloaded = false
+    let nextId = 0
+    const prompts: Array<{ model?: { providerID: string; modelID: string } }> = []
+    const service = ACPService.make({
+      sdk: {
+        config: {
+          providers: () =>
+            Promise.resolve({
+              data: {
+                providers: [
+                  {
+                    ...provider,
+                    id: openaiID,
+                    name: "OpenAI",
+                    options: {},
+                    models: {
+                      "gpt-5.4": {
+                        ...provider.models[modelID]!,
+                        id: oldModelID,
+                        providerID: openaiID,
+                        api: { id: oldModelID, url: "", npm: "@ai-sdk/openai" },
+                      },
+                      "gpt-5.5": {
+                        ...provider.models[modelID]!,
+                        id: newModelID,
+                        providerID: openaiID,
+                        api: {
+                          id: newModelID,
+                          url: reloaded ? "http://127.0.0.1:18432/v1" : "",
+                          npm: "@ai-sdk/openai",
+                        },
+                      },
+                    },
+                  },
+                ],
+                default: {},
+              },
+            }),
+          get: () =>
+            Promise.resolve({
+              data: reloaded
+                ? {
+                    model: "openai/gpt-5.5",
+                    provider: {
+                      openai: {
+                        models: { "gpt-5.5": { provider: { api: "http://127.0.0.1:18432/v1" } } },
+                      },
+                    },
+                  }
+                : { model: "openai/gpt-5.4" },
+            }),
+        },
+        app: {
+          agents: () =>
+            Promise.resolve({
+              data: [
+                { name: "build", mode: "primary", permission: [], options: {} },
+                { name: "plan", mode: "primary", description: "Plan first", permission: [], options: {} },
+              ],
+            }),
+          skills: () => Promise.resolve({ data: [] }),
+        },
+        command: {
+          list: () => Promise.resolve({ data: [] }),
+        },
+        session: {
+          create: () => Promise.resolve({ data: { id: `ses_reload_${++nextId}` } }),
+          list: () => Promise.resolve({ data: [] }),
+          prompt: (input: { model?: { providerID: string; modelID: string } }) => {
+            prompts.push(input)
+            return Promise.resolve({
+              data: {
+                info: assistantInfo({ input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }),
+                parts: [],
+              },
+            })
+          },
+        },
+        mcp: {
+          add: () => Promise.resolve({ data: {} }),
+        },
+      } as unknown as OpencodeClient,
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    // Case 1: switch mode via setSessionConfigOption after reload, then prompt
+    const s1 = await Effect.runPromise(service.newSession({ cwd: "/workspace-mode", mcpServers: [] }))
+    expect(select(s1, "model")?.currentValue).toBe("openai/gpt-5.4")
+
+    reloaded = true
+    GlobalBus.emit("event", {
+      directory: "/workspace-mode",
+      payload: { type: "server.instance.disposed", properties: {} },
+    })
+    const switched = await Effect.runPromise(
+      service.setSessionConfigOption({ sessionId: s1.sessionId, configId: "mode", value: "plan" }),
+    )
+    expect(select(switched, "model")?.currentValue).toBe("openai/gpt-5.5")
+
+    await Effect.runPromise(service.prompt({ sessionId: s1.sessionId, prompt: [{ type: "text", text: "hi" }] }))
+    expect(prompts[0]?.model).toEqual({ providerID: "openai", modelID: "gpt-5.5" })
+
+    // Case 2: trailing slash on cwd must match canonical directory in server.instance.disposed
+    reloaded = false
+    const s2 = await Effect.runPromise(service.newSession({ cwd: "/workspace-slash/", mcpServers: [] }))
+    expect(select(s2, "model")?.currentValue).toBe("openai/gpt-5.4")
+
+    reloaded = true
+    GlobalBus.emit("event", {
+      directory: "/workspace-slash",
+      payload: { type: "server.instance.disposed", properties: {} },
+    })
+    await Effect.runPromise(service.prompt({ sessionId: s2.sessionId, prompt: [{ type: "text", text: "hi" }] }))
+    expect(prompts[1]?.model).toEqual({ providerID: "openai", modelID: "gpt-5.5" })
+
+    // Case 3: failed setSessionModel after reload must not skip reconciliation on next prompt
+    reloaded = false
+    const s3 = await Effect.runPromise(service.newSession({ cwd: "/workspace-invalid-model", mcpServers: [] }))
+    expect(select(s3, "model")?.currentValue).toBe("openai/gpt-5.4")
+
+    reloaded = true
+    GlobalBus.emit("event", {
+      directory: "/workspace-invalid-model",
+      payload: { type: "server.instance.disposed", properties: {} },
+    })
+    await expect(
+      Effect.runPromise(service.setSessionModel({ sessionId: s3.sessionId, modelId: "invalid/nonexistent" })),
+    ).rejects.toThrow()
+    await Effect.runPromise(service.prompt({ sessionId: s3.sessionId, prompt: [{ type: "text", text: "hi" }] }))
+    expect(prompts[2]?.model).toEqual({ providerID: "openai", modelID: "gpt-5.5" })
+  })
 })
 
 function assistantInfo(

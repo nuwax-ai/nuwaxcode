@@ -772,6 +772,118 @@ it.instance(
 )
 
 it.instance(
+  "gitlab intranet instanceUrl is not overridden by stale provider.gitlab.api=https://gitlab.com",
+  Effect.gen(function* () {
+    const urls: string[] = []
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+          urls.push(url)
+          if (url.includes("/direct_access")) {
+            return new Response(JSON.stringify({ token: "direct-access-token", headers: {} }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            })
+          }
+          return new Response(JSON.stringify({ error: { message: "stop" } }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          })
+        }) as typeof fetch),
+      ),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+
+    const svc = yield* Provider.Service
+    const model = yield* svc.getModel(ProviderV2.ID.make("gitlab"), ModelV2.ID.make("duo-chat-haiku-4-5"))
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(urls.length).toBeGreaterThanOrEqual(2)
+    expect(urls.some((u) => u.includes("gitlab.com"))).toBe(false)
+    expect(urls.every((u) => u.startsWith("http://127.0.0.1:18432/"))).toBe(true)
+  }),
+  {
+    config: {
+      model: "gitlab/duo-chat-haiku-4-5",
+      provider: {
+        gitlab: {
+          api: "https://gitlab.com",
+          options: {
+            instanceUrl: "http://127.0.0.1:18432",
+            apiKey: "intranet-gitlab-key",
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "gitlab explicit aiGatewayUrl matching instanceUrl is preserved when a model overrides provider.api to gitlab.com",
+  Effect.gen(function* () {
+    const urls: string[] = []
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+          urls.push(url)
+          if (url.includes("/direct_access")) {
+            return new Response(JSON.stringify({ token: "direct-access-token", headers: {} }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            })
+          }
+          return new Response(JSON.stringify({ error: { message: "stop" } }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          })
+        }) as typeof fetch),
+      ),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+
+    const svc = yield* Provider.Service
+    const providers = yield* svc.list()
+    const model = yield* svc.getModel(ProviderV2.ID.make("gitlab"), ModelV2.ID.make("duo-chat-haiku-4-5"))
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(urls.length).toBeGreaterThanOrEqual(2)
+    expect(urls.some((u) => u.includes("cloud.gitlab.com"))).toBe(false)
+    expect(urls.some((u) => u.startsWith("http://127.0.0.1:18432/ai/v1/proxy/"))).toBe(true)
+
+    const small = yield* svc.getSmallModel(ProviderV2.ID.make("gitlab"), ModelV2.ID.make("duo-chat-sonnet-4-5"))
+    expect(small?.id).not.toBe(ModelV2.ID.make("duo-chat-haiku-4-5"))
+    expect(
+      Provider.modelEndpointOrigin(providers, { providerID: "gitlab", modelID: "duo-chat-haiku-4-5" }),
+    ).not.toBe(
+      Provider.modelEndpointOrigin(providers, { providerID: "gitlab", modelID: "duo-chat-sonnet-4-5" }),
+    )
+  }),
+  {
+    config: {
+      model: "gitlab/duo-chat-haiku-4-5",
+      provider: {
+        gitlab: {
+          options: {
+            instanceUrl: "http://127.0.0.1:18432",
+            aiGatewayUrl: "http://127.0.0.1:18432",
+            apiKey: "intranet-gitlab-key",
+          },
+          models: {
+            "duo-chat-haiku-4-5": {
+              provider: { api: "https://gitlab.com" },
+            },
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
   "gitlab intranet instanceUrl takes precedence over stale baseURL=https://gitlab.com and skips OAuth refresh",
   Effect.gen(function* () {
     const { requests } = yield* recordRequests

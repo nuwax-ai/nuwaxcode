@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test"
 import { Directory } from "@/acp/directory"
+import { GlobalBus } from "@/bus/global"
 import { Command } from "@/command"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
@@ -183,4 +184,34 @@ describe("ACP directory snapshot", () => {
       ).toBe("build")
     }),
   )
+
+  it.effect("directory invalidation followed by global invalidation reloads both times", () => {
+    const calls: string[] = []
+    return Effect.gen(function* () {
+      const directory = yield* Directory.Service
+      yield* directory.get("/workspace-inval/")
+      expect(calls).toHaveLength(1)
+
+      GlobalBus.emit("event", {
+        directory: "/workspace-inval",
+        payload: { type: "server.instance.disposed", properties: {} },
+      })
+      yield* directory.get("/workspace-inval/")
+      expect(calls).toHaveLength(2)
+
+      GlobalBus.emit("event", {
+        payload: { type: "global.disposed", properties: {} },
+      })
+      yield* directory.get("/workspace-inval/")
+      expect(calls).toHaveLength(3)
+
+      yield* directory.invalidate!("/workspace-inval")
+      yield* directory.get("/workspace-inval/")
+      expect(calls).toHaveLength(4)
+
+      yield* directory.invalidate!()
+      yield* directory.get("/workspace-inval/")
+      expect(calls).toHaveLength(5)
+    }).pipe(Effect.provide(fakeLayer(calls)))
+  })
 })
