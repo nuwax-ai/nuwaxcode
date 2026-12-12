@@ -461,7 +461,7 @@ export function Session() {
       value: "session.share",
       suggested: route.type === "session",
       category: "Session",
-      enabled: sync.data.config.share !== "disabled",
+      enabled: sync.data.config.share === "manual" || sync.data.config.share === "auto",
       slash: {
         name: "share",
       },

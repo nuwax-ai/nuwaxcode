@@ -15,6 +15,7 @@ import type { SessionID } from "@/session/schema"
 import { Database } from "@opencode-ai/core/database/database"
 import { eq } from "drizzle-orm"
 import { Config } from "@/config/config"
+import { RuntimeFlags } from "@/effect/runtime-flags"
 import { SessionShareTable } from "@opencode-ai/core/share/sql"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { ModelV2 } from "@opencode-ai/core/model"
@@ -120,11 +121,15 @@ export const layer = Layer.effect(
     const httpOk = HttpClient.filterStatusOk(http)
     const provider = yield* Provider.Service
     const session = yield* Session.Service
+    const flags = yield* RuntimeFlags.Service
 
-    // Read on every use: syncing sends session content off-machine, and the config can change
-    // after the instance started (e.g. sessions shared before sharing was disabled).
+    // Read on every use: sharing stays off unless explicitly opted in ("manual", "auto", or OPENCODE_AUTO_SHARE),
+    // so historical shares in an existing DB never upload in the background by default.
     const sharingDisabled = Effect.fnUntraced(function* () {
-      return disabled || (yield* cfg.get()).share === "disabled"
+      if (disabled) return true
+      const mode = (yield* cfg.get()).share
+      if (mode === "disabled") return true
+      return mode !== "manual" && mode !== "auto" && !flags.autoShare
     })
 
     function sync(sessionID: SessionID, data: Data[]) {
@@ -376,6 +381,7 @@ export const defaultLayer = layer.pipe(
   Layer.provide(FetchHttpClient.layer),
   Layer.provide(Provider.defaultLayer),
   Layer.provide(Session.defaultLayer),
+  Layer.provide(RuntimeFlags.defaultLayer),
 )
 
 export const node = LayerNode.make(layer, [
@@ -386,6 +392,7 @@ export const node = LayerNode.make(layer, [
   httpClient,
   Provider.node,
   Session.node,
+  RuntimeFlags.node,
 ])
 
 export * as ShareNext from "./share-next"

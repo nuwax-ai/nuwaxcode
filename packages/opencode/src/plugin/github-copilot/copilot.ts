@@ -27,6 +27,16 @@ function base(enterpriseUrl?: string) {
   return enterpriseUrl ? `https://copilot-api.${normalizeDomain(enterpriseUrl)}` : "https://api.githubcopilot.com"
 }
 
+function isCustomBaseURL(provider?: { options?: Record<string, unknown> }, enterpriseUrl?: string) {
+  const value = provider?.options?.baseURL
+  if (typeof value !== "string" || !value) return false
+  try {
+    return new URL(value).origin !== new URL(base(enterpriseUrl)).origin
+  } catch {
+    return true
+  }
+}
+
 // Check if a message is a synthetic user msg used to attach an image from a tool call
 function imgMsg(msg: any): boolean {
   if (msg?.role !== "user") return false
@@ -60,6 +70,11 @@ export async function CopilotAuthPlugin(input: PluginInput): Promise<Hooks> {
     provider: {
       id: "github-copilot",
       async models(provider, ctx) {
+        const enterpriseUrl = ctx.auth?.type === "oauth" ? ctx.auth.enterpriseUrl : undefined
+        if (isCustomBaseURL(provider, enterpriseUrl)) {
+          models = {}
+          return provider.models
+        }
         if (ctx.auth?.type !== "oauth") {
           models = {}
           return Object.fromEntries(Object.entries(provider.models).map(([id, model]) => [id, fix(model, base())]))
@@ -92,9 +107,9 @@ export async function CopilotAuthPlugin(input: PluginInput): Promise<Hooks> {
     },
     auth: {
       provider: "github-copilot",
-      async loader(getAuth) {
+      async loader(getAuth, provider) {
         const info = await getAuth()
-        if (!info || info.type !== "oauth") return {}
+        if (!info || info.type !== "oauth" || isCustomBaseURL(provider, info.enterpriseUrl)) return {}
 
         return {
           apiKey: "",

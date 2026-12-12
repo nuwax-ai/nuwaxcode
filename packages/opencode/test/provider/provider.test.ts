@@ -245,6 +245,226 @@ it.instance(
   { config: { provider: { openai: { options: { baseURL: "http://127.0.0.1:18432/v1" } } } } },
 )
 
+const recordRequests = Effect.acquireRelease(
+  Effect.sync(() => {
+    const requests: Array<{ url: string; authorization: string | null }> = []
+    const implementation = ((input: URL | Request | string, init?: RequestInit) => {
+      const url = input instanceof URL ? input.href : typeof input === "string" ? input : input.url
+      const headers = new Headers(input instanceof Request ? input.headers : undefined)
+      if (init?.headers) new Headers(init.headers).forEach((value, key) => headers.set(key, value))
+      requests.push({ url, authorization: headers.get("authorization") })
+      return Promise.resolve(new Response(JSON.stringify({ error: { message: "stub stop" } }), { status: 400 }))
+    }) as typeof fetch
+    const spy = spyOn(globalThis, "fetch").mockImplementation(implementation)
+    return { requests, spy }
+  }),
+  ({ spy }) => Effect.sync(() => spy.mockRestore()),
+)
+
+const invokeLanguage = (language: { doGenerate: (input: any) => PromiseLike<unknown> }) =>
+  Effect.promise(() =>
+    Promise.resolve(
+      language.doGenerate({
+        prompt: [{ role: "user", content: [{ type: "text", text: "ping" }] }],
+      }),
+    ).catch(() => undefined),
+  )
+
+it.instance(
+  "provider.xai.api pointing at a gateway skips expired xai OAuth refresh and sends XAI_API_KEY",
+  Effect.gen(function* () {
+    const { requests } = yield* recordRequests
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      xai: { type: "oauth", refresh: "stale-rt", access: "stale-at", expires: 0 },
+    })
+    yield* set("XAI_API_KEY", "intranet-xai-key")
+
+    const svc = yield* Provider.Service
+    const model = yield* svc.getModel(ProviderV2.ID.make("xai"), ModelV2.ID.make("grok-3"))
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(requests.length).toBeGreaterThan(0)
+    expect(requests.every((r) => r.url.startsWith("http://127.0.0.1:18432/v1/"))).toBe(true)
+    expect(requests.every((r) => r.authorization === "Bearer intranet-xai-key")).toBe(true)
+  }),
+  {
+    config: {
+      provider: {
+        xai: {
+          api: "http://127.0.0.1:18432/v1",
+          models: { "grok-3": {} },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "per-model xai provider.api pointing at a gateway skips expired xai OAuth refresh and sends XAI_API_KEY",
+  Effect.gen(function* () {
+    const { requests } = yield* recordRequests
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      xai: { type: "oauth", refresh: "stale-rt", access: "stale-at", expires: 0 },
+    })
+    yield* set("XAI_API_KEY", "intranet-xai-key")
+
+    const svc = yield* Provider.Service
+    const model = yield* svc.getModel(ProviderV2.ID.make("xai"), ModelV2.ID.make("grok-3"))
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(requests.length).toBeGreaterThan(0)
+    expect(requests.every((r) => r.url.startsWith("http://127.0.0.1:18432/v1/"))).toBe(true)
+    expect(requests.every((r) => r.authorization === "Bearer intranet-xai-key")).toBe(true)
+  }),
+  {
+    config: {
+      provider: {
+        xai: {
+          models: { "grok-3": { provider: { api: "http://127.0.0.1:18432/v1" } } },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "provider.openai.api pointing at a gateway skips OAUTH_DUMMY_KEY and sends OPENAI_API_KEY",
+  Effect.gen(function* () {
+    const { requests } = yield* recordRequests
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      openai: { type: "oauth", refresh: "stale-rt", access: "stale-at", expires: 0 },
+    })
+    yield* set("OPENAI_API_KEY", "intranet-openai-key")
+
+    const svc = yield* Provider.Service
+    const model = yield* svc.getModel(ProviderV2.ID.openai, ModelV2.ID.make("gpt-5.4"))
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(requests.length).toBeGreaterThan(0)
+    expect(requests.every((r) => r.url.startsWith("http://127.0.0.1:18432/v1/"))).toBe(true)
+    expect(requests.every((r) => r.authorization === "Bearer intranet-openai-key")).toBe(true)
+  }),
+  {
+    config: {
+      provider: {
+        openai: {
+          api: "http://127.0.0.1:18432/v1",
+          models: { "gpt-5.4": {} },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "provider.openai.api without explicit models propagates gateway url to catalog models and sends OPENAI_API_KEY",
+  Effect.gen(function* () {
+    const { requests } = yield* recordRequests
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      openai: { type: "oauth", refresh: "stale-rt", access: "stale-at", expires: 0 },
+    })
+    yield* set("OPENAI_API_KEY", "intranet-openai-key")
+
+    const svc = yield* Provider.Service
+    const model = yield* svc.getModel(ProviderV2.ID.openai, ModelV2.ID.make("gpt-4o"))
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(requests.length).toBeGreaterThan(0)
+    expect(requests.every((r) => r.url.startsWith("http://127.0.0.1:18432/v1/"))).toBe(true)
+    expect(requests.every((r) => r.authorization === "Bearer intranet-openai-key")).toBe(true)
+  }),
+  {
+    config: {
+      provider: {
+        openai: {
+          api: "http://127.0.0.1:18432/v1",
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "getSmallModel does not pick an unconfigured public catalog model when only per-model custom endpoints exist",
+  Effect.gen(function* () {
+    yield* set("OPENAI_API_KEY", "intranet-openai-key")
+    const small = yield* Provider.use.getSmallModel(ProviderV2.ID.openai)
+    expect(small).toBeUndefined()
+  }),
+  {
+    config: {
+      provider: {
+        openai: {
+          models: {
+            "gpt-5.4": { provider: { api: "http://127.0.0.1:18432/v1" } },
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "stored Copilot login does not query api.githubcopilot.com when config targets an intranet provider",
+  Effect.gen(function* () {
+    const { urls } = yield* recordFetch
+    yield* seedCopilotLogin
+
+    const providers = yield* list
+
+    expect(providers[ProviderV2.ID.make("intranet")]).toBeDefined()
+    expect(urls).toEqual([])
+  }),
+  {
+    config: {
+      model: "intranet/test-model",
+      provider: {
+        intranet: {
+          name: "Intranet",
+          npm: "@ai-sdk/openai-compatible",
+          env: [],
+          models: { "test-model": { name: "Test Model", tool_call: true, limit: { context: 128000, output: 4096 } } },
+          options: { apiKey: "intranet-key", baseURL: "http://127.0.0.1:18432/v1" },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "github-copilot configured with a custom baseURL skips public model discovery and keeps gateway apiKey",
+  Effect.gen(function* () {
+    const { requests } = yield* recordRequests
+    yield* seedCopilotLogin
+
+    const svc = yield* Provider.Service
+    const providers = yield* svc.list()
+    expect(requests).toEqual([])
+    expect(providers[ProviderV2.ID.make("github-copilot")]).toBeDefined()
+
+    const model = yield* svc.getModel(ProviderV2.ID.make("github-copilot"), ModelV2.ID.make("gpt-4.1"))
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(requests.length).toBeGreaterThan(0)
+    expect(requests.every((r) => r.url.startsWith("http://127.0.0.1:18432/v1/"))).toBe(true)
+    expect(requests.every((r) => r.authorization === "Bearer intranet-copilot-key")).toBe(true)
+  }),
+  {
+    config: {
+      provider: {
+        "github-copilot": {
+          options: { baseURL: "http://127.0.0.1:18432/v1", apiKey: "intranet-copilot-key" },
+        },
+      },
+    },
+  },
+)
+
 it.instance(
   "model whitelist filters models for provider",
   Effect.gen(function* () {

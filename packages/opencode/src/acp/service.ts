@@ -239,13 +239,13 @@ export function make(input: {
     )
     const restored = restoreFromMessages(messages.map((item) => item.info))
     // 切模型重建进程后 session 旧模型引用可能已不在新进程注册表中——回退当前默认
-    const { model } = resolveModel(restored.model, snapshot)
+    const { model, fellBack } = resolveModel(restored.model, snapshot)
     const state = yield* session.load({
       id: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers,
       model,
-      variant: restored.variant ?? selectVariant(snapshot, model),
+      variant: fellBack ? selectVariant(snapshot, model) : (restored.variant ?? selectVariant(snapshot, model)),
       modeId: restored.modeId ?? (snapshot.availableModes.length > 0 ? snapshot.defaultModeID : undefined),
     })
     sessionSnapshots.set(state.id, snapshot)
@@ -325,13 +325,13 @@ export function make(input: {
     )
     const restored = restoreFromMessages(messages.map((item) => item.info))
     // 切模型重建进程后 session 旧模型引用可能已不在新进程注册表中——回退当前默认
-    const { model } = resolveModel(restored.model, snapshot)
+    const { model, fellBack } = resolveModel(restored.model, snapshot)
     const state = yield* session.load({
       id: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers ?? [],
       model,
-      variant: restored.variant ?? selectVariant(snapshot, model),
+      variant: fellBack ? selectVariant(snapshot, model) : (restored.variant ?? selectVariant(snapshot, model)),
       modeId: restored.modeId ?? (snapshot.availableModes.length > 0 ? snapshot.defaultModeID : undefined),
     })
     sessionSnapshots.set(state.id, snapshot)
@@ -395,13 +395,13 @@ export function make(input: {
     )
     const restored = restoreFromMessages(messages.map((item) => item.info))
     // 切模型重建进程后 session 旧模型引用可能已不在新进程注册表中——回退当前默认
-    const { model } = resolveModel(restored.model, snapshot)
+    const { model, fellBack } = resolveModel(restored.model, snapshot)
     const state = yield* session.load({
       id: forked.id,
       cwd: params.cwd,
       mcpServers: params.mcpServers ?? [],
       model,
-      variant: restored.variant ?? selectVariant(snapshot, model),
+      variant: fellBack ? selectVariant(snapshot, model) : (restored.variant ?? selectVariant(snapshot, model)),
       modeId: restored.modeId ?? (snapshot.availableModes.length > 0 ? snapshot.defaultModeID : undefined),
     })
     sessionSnapshots.set(state.id, snapshot)
@@ -796,12 +796,13 @@ async function loadDirectorySnapshot(sdk: OpencodeClient, directory: string) {
       ProviderV2.ID,
       Provider.Info
     >
+    const configuredModel = configResponse?.data?.model
+    const declared = Object.keys(configResponse?.data?.provider ?? {})
+    const configuredProviders = Array.from(
+      new Set([...declared, ...(configuredModel ? [Provider.parseModel(configuredModel).providerID] : [])]),
+    ).map((id) => ProviderV2.ID.make(id))
     const defaultModelStarted = performance.now()
-    const defaultModel = defaultModelFromConfig(
-      configResponse?.data?.model,
-      providers,
-      Object.keys(configResponse?.data?.provider ?? {}),
-    )
+    const defaultModel = defaultModelFromConfig(configuredModel, providers, declared)
     ACPProfile.duration("acp.directory.defaultModel.resolve", defaultModelStarted, { configured: !!defaultModel })
     const modes = agents
       .filter((agent) => agent.mode !== "subagent" && agent.hidden !== true)
@@ -830,6 +831,7 @@ async function loadDirectorySnapshot(sdk: OpencodeClient, directory: string) {
       defaultModeID: agents.find((agent) => agent.mode === "primary" && agent.hidden !== true)?.name ?? "build",
       commands: commands.toSorted((a, b) => a.name.localeCompare(b.name)),
       ...(defaultModel ? { defaultModel } : {}),
+      ...(configuredProviders.length ? { configuredProviders } : {}),
     })
   })
 }
@@ -888,6 +890,11 @@ function resolveModel(
   snapshot: Directory.Snapshot,
 ) {
   if (!ref) return { model: selectDefaultModel(snapshot), fellBack: false }
+  // Once config declares providers or pins a model, restoring an old session must not
+  // stay on an undeclared provider (e.g. a leftover OpenCode Zen login).
+  if (snapshot.configuredProviders?.length && !snapshot.configuredProviders.includes(ref.providerID)) {
+    return { model: selectDefaultModel(snapshot), fellBack: true }
+  }
   const exists = snapshot.modelOptions.some(
     (m) => m.providerID === ref.providerID && m.modelID === ref.modelID,
   )

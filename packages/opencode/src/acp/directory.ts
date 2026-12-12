@@ -1,5 +1,6 @@
 import { Agent } from "@/agent/agent"
 import { Command } from "@/command"
+import { Config } from "@/config/config"
 import { InstanceRef } from "@/effect/instance-ref"
 import { InstanceStore } from "@/project/instance-store"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -37,6 +38,7 @@ export type Snapshot = {
   readonly defaultModeID: string
   readonly availableCommands: readonly Command.Info[]
   readonly defaultModel?: DefaultModel
+  readonly configuredProviders?: readonly ProviderV2.ID[]
 }
 
 export interface LoaderInterface {
@@ -64,6 +66,7 @@ export const build = (input: {
   readonly defaultModeID: string
   readonly commands: readonly Command.Info[]
   readonly defaultModel?: DefaultModel
+  readonly configuredProviders?: readonly ProviderV2.ID[]
 }): Snapshot => {
   const modelOptions = Provider.sort(
     Object.values(input.providers).flatMap((provider) =>
@@ -99,6 +102,7 @@ export const build = (input: {
       : (input.modes[0]?.id ?? input.defaultModeID),
     availableCommands: input.commands,
     ...(input.defaultModel ? { defaultModel: input.defaultModel } : {}),
+    ...(input.configuredProviders?.length ? { configuredProviders: input.configuredProviders } : {}),
   }
 }
 
@@ -106,6 +110,7 @@ export const loaderLayer = Layer.effect(
   Loader,
   Effect.gen(function* () {
     const store = yield* InstanceStore.Service
+    const config = yield* Config.Service
     const provider = yield* Provider.Service
     const agent = yield* Agent.Service
     const command = yield* Command.Service
@@ -114,11 +119,17 @@ export const loaderLayer = Layer.effect(
       load: Effect.fn("ACPDirectoryLoader.load")(function* (directory) {
         const ctx = yield* store.load({ directory })
         return yield* Effect.gen(function* () {
-          const providers = yield* provider.list()
+          const [cfg, providers] = yield* Effect.all([config.get(), provider.list()], { concurrency: "unbounded" })
           const [agents, defaultAgent, commands, defaultModel] = yield* Effect.all(
             [agent.list(), agent.defaultInfo(), command.list(), provider.defaultModel().pipe(Effect.option)],
             { concurrency: "unbounded" },
           )
+          const configuredProviders = Array.from(
+            new Set([
+              ...Object.keys(cfg.provider ?? {}),
+              ...(cfg.model ? [Provider.parseModel(cfg.model).providerID] : []),
+            ]),
+          ).map((id) => ProviderV2.ID.make(id))
           return build({
             directory,
             providers,
@@ -132,6 +143,7 @@ export const loaderLayer = Layer.effect(
             defaultModeID: defaultAgent.name,
             commands: commands.toSorted((a, b) => a.name.localeCompare(b.name)),
             ...(defaultModel._tag === "Some" ? { defaultModel: defaultModel.value } : {}),
+            ...(configuredProviders.length ? { configuredProviders } : {}),
           })
         }).pipe(Effect.provideService(InstanceRef, ctx))
       }),
@@ -201,6 +213,7 @@ export const layer = Layer.effect(
 
 export const defaultLayer = layer.pipe(
   Layer.provide(loaderLayer),
+  Layer.provide(Config.defaultLayer),
   Layer.provide(Provider.defaultLayer),
   Layer.provide(Agent.defaultLayer),
   Layer.provide(Command.defaultLayer),

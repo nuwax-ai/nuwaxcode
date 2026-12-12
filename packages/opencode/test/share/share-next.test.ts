@@ -173,7 +173,7 @@ describe("ShareNext", () => {
           expect(seen[0].url).toBe("https://legacy-share.example.com/api/share")
         }).pipe(Effect.provide(integrationLayer(client)))
       },
-      { config: { enterprise: { url: "https://legacy-share.example.com" } } },
+      { config: { share: "manual", enterprise: { url: "https://legacy-share.example.com" } } },
     ),
   )
 
@@ -208,22 +208,25 @@ describe("ShareNext", () => {
           ])
         }).pipe(Effect.provide(integrationLayer(client)))
       },
-      { config: { enterprise: { url: "https://legacy-share.example.com" } } },
+      { config: { share: "manual", enterprise: { url: "https://legacy-share.example.com" } } },
     ),
   )
 
   it.live("create fails on a non-ok response and does not persist a share", () =>
-    provideTmpdirInstance(() => {
-      const client = HttpClient.make((req) => Effect.succeed(json(req, { error: "bad" }, 500)))
-      return Effect.gen(function* () {
-        const session = yield* (yield* Session.Service).create({ title: "test" })
+    provideTmpdirInstance(
+      () => {
+        const client = HttpClient.make((req) => Effect.succeed(json(req, { error: "bad" }, 500)))
+        return Effect.gen(function* () {
+          const session = yield* (yield* Session.Service).create({ title: "test" })
 
-        const exit = yield* ShareNext.Service.use((svc) => Effect.exit(svc.create(session.id)))
+          const exit = yield* ShareNext.Service.use((svc) => Effect.exit(svc.create(session.id)))
 
-        expect(Exit.isFailure(exit)).toBe(true)
-        expect(yield* share(session.id)).toBeUndefined()
-      }).pipe(Effect.provide(integrationLayer(client)))
-    }),
+          expect(Exit.isFailure(exit)).toBe(true)
+          expect(yield* share(session.id)).toBeUndefined()
+        }).pipe(Effect.provide(integrationLayer(client)))
+      },
+      { config: { share: "manual" } },
+    ),
   )
 
   it.live("ShareNext coalesces rapid diff events into one delayed sync with latest data", () =>
@@ -320,7 +323,7 @@ describe("ShareNext", () => {
           ])
         }).pipe(Effect.provide(integrationLayer(client)))
       },
-      { config: { enterprise: { url: "https://legacy-share.example.com" } } },
+      { config: { share: "manual", enterprise: { url: "https://legacy-share.example.com" } } },
     ),
   )
 
@@ -373,6 +376,45 @@ describe("ShareNext", () => {
         }).pipe(Effect.provide(integrationLayer(client)))
       },
       { config: { share: "disabled", enterprise: { url: "https://legacy-share.example.com" } } },
+    ),
+  )
+
+  it.live("omitting share in config disables syncing sessions shared earlier by default", () =>
+    provideTmpdirInstance(
+      () => {
+        const seen: string[] = []
+        const client = HttpClient.make((req) => {
+          seen.push(req.url)
+          return Effect.succeed(json(req, { ok: true }))
+        })
+
+        return Effect.gen(function* () {
+          const share = yield* ShareNext.Service
+          const session = yield* Session.Service
+
+          const info = yield* session.create({ title: "first" })
+          yield* share.init()
+          yield* Effect.sleep(50)
+          const { db } = yield* Database.Service
+          yield* db
+            .insert(SessionShareTable)
+            .values({
+              session_id: info.id,
+              id: "shr_abc",
+              url: "https://legacy-share.example.com/share/abc",
+              secret: "sec_123",
+            })
+            .run()
+            .pipe(Effect.orDie)
+
+          yield* session.setTitle({ sessionID: info.id, title: "updated title" })
+          // Sync is delayed by one second; waiting past it proves nothing was sent.
+          yield* Effect.sleep(1500)
+
+          expect(seen).toEqual([])
+        }).pipe(Effect.provide(integrationLayer(client)))
+      },
+      { config: { enterprise: { url: "https://legacy-share.example.com" } } },
     ),
   )
 })

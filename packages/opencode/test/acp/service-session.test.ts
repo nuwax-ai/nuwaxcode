@@ -1444,6 +1444,98 @@ describe("ACP service sessions", () => {
     expect(models && "currentValue" in models ? models.currentValue : undefined).toBe("unknown/unknown")
     expect((creates[0] as { model?: unknown }).model).toBeUndefined()
   })
+
+  it("resumeSession, loadSession, and forkSession switch off an undeclared historical provider when config targets intranet", async () => {
+    const zenID = ProviderV2.ID.make("opencode")
+    const intranetID = ProviderV2.ID.make("intranet")
+    const zenModel = { ...provider.models[modelID]!, id: ModelV2.ID.make("big-pickle"), providerID: zenID }
+    const intranetModel = { ...provider.models[modelID]!, providerID: intranetID }
+    const prompts: Array<{ model?: { providerID: string; modelID: string } }> = []
+    const service = ACPService.make({
+      sdk: {
+        config: {
+          providers: () =>
+            Promise.resolve({
+              data: {
+                providers: [
+                  { ...provider, id: zenID, name: "OpenCode Zen", models: { "big-pickle": zenModel } },
+                  { ...provider, id: intranetID, name: "Intranet", models: { [modelID]: intranetModel } },
+                ],
+                default: {},
+              },
+            }),
+          get: () =>
+            Promise.resolve({
+              data: {
+                model: `intranet/${modelID}`,
+                provider: { intranet: { name: "Intranet" } },
+              },
+            }),
+        },
+        app: {
+          agents: () => Promise.resolve({ data: [{ name: "build", mode: "primary", permission: [], options: {} }] }),
+          skills: () => Promise.resolve({ data: [] }),
+        },
+        command: {
+          list: () => Promise.resolve({ data: [] }),
+        },
+        session: {
+          get: ({ sessionID }: { sessionID: string }) => Promise.resolve({ data: { id: sessionID } }),
+          fork: () => Promise.resolve({ data: { id: "ses_forked" } }),
+          list: () => Promise.resolve({ data: [] }),
+          messages: () =>
+            Promise.resolve({
+              data: [
+                {
+                  info: {
+                    role: "user",
+                    model: { providerID: "opencode", modelID: "big-pickle", variant: "high" },
+                    agent: "build",
+                  },
+                  parts: [],
+                },
+              ],
+            }),
+          prompt: (input: { model?: { providerID: string; modelID: string } }) => {
+            prompts.push(input)
+            return Promise.resolve({
+              data: {
+                info: assistantInfo({ input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }),
+                parts: [],
+              },
+            })
+          },
+        },
+        mcp: {
+          add: () => Promise.resolve({ data: {} }),
+        },
+      } as unknown as OpencodeClient,
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    const resumed = await Effect.runPromise(
+      service.resumeSession({ cwd: "/workspace", sessionId: "ses_old_resume", mcpServers: [] }),
+    )
+    expect(select(resumed, "model")?.currentValue).toBe(`intranet/${modelID}`)
+    await Effect.runPromise(service.prompt({ sessionId: "ses_old_resume", prompt: [{ type: "text", text: "hi" }] }))
+    expect(prompts[0]?.model).toEqual({ providerID: "intranet", modelID })
+
+    const loaded = await Effect.runPromise(
+      service.loadSession({ cwd: "/workspace", sessionId: "ses_old_load", mcpServers: [] }),
+    )
+    expect(select(loaded, "model")?.currentValue).toBe(`intranet/${modelID}`)
+
+    const forked = await Effect.runPromise(
+      service.forkSession({ cwd: "/workspace", sessionId: "ses_old_fork", mcpServers: [] }),
+    )
+    expect(select(forked, "model")?.currentValue).toBe(`intranet/${modelID}`)
+  })
 })
 
 function assistantInfo(
