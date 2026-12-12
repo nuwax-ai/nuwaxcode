@@ -1,6 +1,7 @@
 import { EOL } from "os"
 import { Effect } from "effect"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
+import { Flag } from "@opencode-ai/core/flag/flag"
 import { effectCmd, fail } from "../effect-cmd"
 import { UI } from "../ui"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -20,14 +21,22 @@ export const ModelsCommand = effectCmd({
         type: "boolean",
       })
       .option("refresh", {
-        describe: "refresh the models cache from models.dev",
+        describe: "refresh the model catalog from OPENCODE_MODELS_URL",
         type: "boolean",
       }),
   handler: Effect.fn("Cli.models")(function* (args) {
     const { Provider } = yield* Effect.promise(() => import("@/provider/provider"))
     if (args.refresh) {
-      yield* ModelsDev.Service.use((s) => s.refresh(true))
-      UI.println(UI.Style.TEXT_SUCCESS_BOLD + "Models cache refreshed" + UI.Style.TEXT_NORMAL)
+      if (!Flag.OPENCODE_MODELS_URL) {
+        UI.println(
+          UI.Style.TEXT_WARNING_BOLD +
+            "OPENCODE_MODELS_URL is not set: models come from the built-in catalog and were not refreshed" +
+            UI.Style.TEXT_NORMAL,
+        )
+      } else {
+        yield* ModelsDev.Service.use((s) => s.refresh(true))
+        UI.println(UI.Style.TEXT_SUCCESS_BOLD + "Models cache refreshed" + UI.Style.TEXT_NORMAL)
+      }
     }
 
     const provider = yield* Provider.Service

@@ -1,4 +1,5 @@
 import { NamedError } from "@opencode-ai/core/util/error"
+import { providerUnavailable } from "@/cli/error"
 import { ConfigErrorV1 } from "@opencode-ai/core/v1/config/error"
 import { Cause, Effect } from "effect"
 import { HttpRouter, HttpServerError, HttpServerRespondable, HttpServerResponse } from "effect/unstable/http"
@@ -23,6 +24,17 @@ export const errorLayer = HttpRouter.middleware<{ handles: unknown }>()((effect)
         ConfigErrorV1.DirectoryTypoError.isInstance(error)
       ) {
         return Effect.succeed(HttpServerResponse.jsonUnsafe(error.toObject(), { status: 400 }))
+      }
+
+      // A missing model configuration is the user's to fix, so it gets a readable 4xx like a broken config.
+      const unavailable = providerUnavailable(error)
+      if (unavailable) {
+        return Effect.succeed(
+          HttpServerResponse.jsonUnsafe(
+            { name: unavailable.name, data: { message: unavailable.message } },
+            { status: 400 },
+          ),
+        )
       }
 
       const ref = `err_${crypto.randomUUID().slice(0, 8)}`

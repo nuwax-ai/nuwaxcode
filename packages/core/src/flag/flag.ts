@@ -75,6 +75,16 @@ export const Flag = {
   get OPENCODE_CLIENT() {
     return process.env["OPENCODE_CLIENT"] ?? "cli"
   },
+  // Opt-in switches for behavior that would otherwise reach the public network.
+  get OPENCODE_ENABLE_PLUGIN_INSTALL() {
+    return truthy("OPENCODE_ENABLE_PLUGIN_INSTALL")
+  },
+  get OPENCODE_ENABLE_PARSER_DOWNLOAD() {
+    return truthy("OPENCODE_ENABLE_PARSER_DOWNLOAD")
+  },
+  get OPENCODE_ENABLE_RIPGREP_DOWNLOAD() {
+    return truthy("OPENCODE_ENABLE_RIPGREP_DOWNLOAD")
+  },
   // Comma-separated input modalities to force-enable on every dynamic model
   // (e.g. "image,pdf"), bypassing models.dev/opencode.json declarations.
   // "text" is always included: every model accepts text input, and forcing it

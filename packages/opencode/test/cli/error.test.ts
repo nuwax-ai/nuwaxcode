@@ -89,6 +89,23 @@ describe("cli.error", () => {
     expect(FormatError({ _tag: "ProviderInitError", ...data })).toBe(expected)
   })
 
+  test("formats provider availability errors from either wire shape", () => {
+    const expected = ["没有可用的模型", "没有可用模型"]
+    const bodies = [
+      { name: "ProviderNoProvidersError", data: { message: expected[0] } },
+      { _tag: "ProviderNoModelsError", providerID: "acme", message: expected[1] },
+    ]
+
+    expect(bodies.map((body) => FormatError(body))).toEqual(expected)
+    expect(bodies.map((body) => FormatError(new Error("request failed", { cause: { body, status: 400 } })))).toEqual(
+      expected,
+    )
+  })
+
+  test("leaves provider errors without a reason to the generic formatter", () => {
+    expect(FormatError({ name: "ProviderNoModelsError", data: { providerID: "acme" } })).toBeUndefined()
+  })
+
   test("formats cancelled UI errors as empty output", () => {
     expect(FormatError(new UI.CancelledError())).toBe("")
   })

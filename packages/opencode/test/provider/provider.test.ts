@@ -392,6 +392,7 @@ it.instance(
     const error = yield* Provider.use.defaultModel().pipe(Effect.flip)
     expect(error).toBeInstanceOf(Provider.NoProvidersError)
     expect(error._tag).toBe("ProviderNoProvidersError")
+    expect(error.message).toContain("没有可用的模型")
   }),
   { config: { enabled_providers: [] } },
 )
@@ -1782,11 +1783,11 @@ it.effect("opencode loader keeps paid models when config apiKey is present", () 
         .pipe(provideInstanceEffect(directory))
         .pipe(Effect.provide(InstanceLayer.layer), Effect.provide(CrossSpawnSpawner.defaultLayer))
 
-    const none = paid(yield* listIn(noneDir))
-    const keyedCount = paid(yield* listIn(keyedDir))
+    const none = yield* listIn(noneDir)
+    const keyed = yield* listIn(keyedDir)
 
-    expect(none).toBe(0)
-    expect(keyedCount).toBeGreaterThan(0)
+    expect(none[ProviderV2.ID.make("opencode")]).toBeUndefined()
+    expect(paid(keyed)).toBeGreaterThan(0)
   }).pipe(provideMultiInstance),
 )
 
@@ -1801,7 +1802,7 @@ it.effect("opencode loader keeps paid models when auth exists", () =>
         .pipe(provideInstanceEffect(directory))
         .pipe(Effect.provide(InstanceLayer.layer), Effect.provide(CrossSpawnSpawner.defaultLayer))
 
-    const none = paid(yield* listIn(noneDir))
+    const none = yield* listIn(noneDir)
 
     const authPath = path.join(Global.Path.data, "auth.json")
     const original = yield* Effect.promise(() => Filesystem.readText(authPath).catch(() => undefined))
@@ -1815,9 +1816,28 @@ it.effect("opencode loader keeps paid models when auth exists", () =>
         }),
     )
 
-    const keyedCount = paid(yield* listIn(keyedDir))
+    const keyed = yield* listIn(keyedDir)
 
-    expect(none).toBe(0)
-    expect(keyedCount).toBeGreaterThan(0)
+    expect(none[ProviderV2.ID.make("opencode")]).toBeUndefined()
+    expect(paid(keyed)).toBeGreaterThan(0)
+  }).pipe(provideMultiInstance),
+)
+
+it.effect("opencode loader serves the keyless tier when the provider is configured on purpose", () =>
+  Effect.gen(function* () {
+    const dir = yield* tmpdirScoped({
+      config: { provider: { opencode: { models: { "big-pickle": { name: "Big Pickle" } } } } },
+    })
+
+    const providers = yield* Provider.use
+      .list()
+      .pipe(provideInstanceEffect(dir))
+      .pipe(Effect.provide(InstanceLayer.layer), Effect.provide(CrossSpawnSpawner.defaultLayer))
+
+    const opencode = providers[ProviderV2.ID.make("opencode")]
+    expect(opencode).toBeDefined()
+    expect(opencode?.options.apiKey).toBe("public")
+    expect(opencode?.models[ModelV2.ID.make("big-pickle")]).toBeDefined()
+    expect(paid(providers)).toBe(0)
   }).pipe(provideMultiInstance),
 )

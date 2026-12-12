@@ -1,4 +1,7 @@
-export default {
+import { addDefaultParsers } from "@opentui/core"
+import { Flag } from "@opencode-ai/core/flag/flag"
+
+const config = {
   // NOTE: FOR markdown, javascript and typescript, we use the opentui built-in parsers
   // Warn: when taking queries from the nvim-treesitter repo, make sure to include the query dependencies as well
   //       marked with for example `; inherits: ecma` at the top of the file. Just put the dependencies before the actual query.
@@ -383,4 +386,14 @@ export default {
       },
     },
   ],
+}
+
+export default config
+
+// Every parser above is fetched from GitHub on first use, so highlighting for
+// these languages stays off until the operator allows the download.
+export function registerDefaultParsers(add: typeof addDefaultParsers = addDefaultParsers) {
+  if (!Flag.OPENCODE_ENABLE_PARSER_DOWNLOAD) return false
+  add(config.parsers)
+  return true
 }

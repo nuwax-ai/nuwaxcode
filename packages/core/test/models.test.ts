@@ -1,4 +1,4 @@
-import { describe, expect, beforeAll, beforeEach, afterAll } from "bun:test"
+import { describe, expect, beforeAll, beforeEach, afterAll, afterEach } from "bun:test"
 import { Effect, Layer, Ref } from "effect"
 import { HttpClient, HttpClientResponse } from "effect/unstable/http"
 import { FSUtil } from "@opencode-ai/core/fs-util"
@@ -14,16 +14,21 @@ import path from "path"
 // resolve providers without network. These tests need to drive the on-disk
 // cache themselves and silence the eager refresh fork. Save/restore around
 // the suite — never leak the mutation to subsequent test files in the same
-// bun process.
+// bun process. The mirror (https://models.dev) is explicit because without
+// OPENCODE_MODELS_URL nothing is ever read from or written to the network.
 const ORIGINAL_MODELS_PATH = Flag.OPENCODE_MODELS_PATH
 const ORIGINAL_DISABLE_FETCH = Flag.OPENCODE_DISABLE_MODELS_FETCH
+const ORIGINAL_MODELS_URL = Flag.OPENCODE_MODELS_URL
+const MIRROR = "https://models.dev"
 beforeAll(() => {
   Flag.OPENCODE_MODELS_PATH = undefined
   Flag.OPENCODE_DISABLE_MODELS_FETCH = true
+  Flag.OPENCODE_MODELS_URL = MIRROR
 })
 afterAll(() => {
   Flag.OPENCODE_MODELS_PATH = ORIGINAL_MODELS_PATH
   Flag.OPENCODE_DISABLE_MODELS_FETCH = ORIGINAL_DISABLE_FETCH
+  Flag.OPENCODE_MODELS_URL = ORIGINAL_MODELS_URL
 })
 
 const cacheFile = path.join(Global.Path.cache, "models.json")
@@ -287,6 +292,123 @@ describe("ModelsDev Service", () => {
       // retryTransient retries 5xx, so calls may be > 1.
       const final = yield* Ref.get(state)
       expect(final.calls.length).toBeGreaterThanOrEqual(1)
+    }),
+  )
+})
+
+describe("ModelsDev Service without OPENCODE_MODELS_URL", () => {
+  const globals = globalThis as Record<string, unknown>
+
+  beforeEach(async () => {
+    await rm(cacheFile, { force: true })
+    Flag.OPENCODE_MODELS_URL = undefined
+    Flag.OPENCODE_DISABLE_MODELS_FETCH = false
+  })
+
+  afterEach(() => {
+    delete globals.OPENCODE_MODELS_DEV
+    Flag.OPENCODE_MODELS_URL = MIRROR
+    Flag.OPENCODE_DISABLE_MODELS_FETCH = true
+  })
+
+  it.live("get() serves the bundled snapshot and ignores a cache left by older versions", () =>
+    Effect.gen(function* () {
+      globals.OPENCODE_MODELS_DEV = fixture
+      yield* writeCache(fixture2)
+      const state = yield* Ref.make(initialState)
+      const result = yield* provided(
+        state,
+        ModelsDev.Service.use((s) => s.get()),
+      )
+      expect(result).toEqual(fixture)
+      expect((yield* Ref.get(state)).calls).toEqual([])
+    }),
+  )
+
+  it.live("get() serves an empty catalog when there is no snapshot either", () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(initialState)
+      const result = yield* provided(
+        state,
+        ModelsDev.Service.use((s) => s.get()),
+      )
+      expect(result).toEqual({})
+      expect((yield* Ref.get(state)).calls).toEqual([])
+    }),
+  )
+
+  it.live("get() reads OPENCODE_MODELS_PATH without contacting the network", () =>
+    Effect.gen(function* () {
+      const file = path.join(Global.Path.cache, "custom-models.json")
+      yield* Effect.promise(() =>
+        mkdir(Global.Path.cache, { recursive: true }).then(() => writeFile(file, JSON.stringify(fixture2))),
+      )
+      yield* Effect.acquireRelease(
+        Effect.sync(() => {
+          Flag.OPENCODE_MODELS_PATH = file
+        }),
+        () =>
+          Effect.promise(() =>
+            rm(file, { force: true }).then(() => {
+              Flag.OPENCODE_MODELS_PATH = undefined
+            }),
+          ),
+      )
+      const state = yield* Ref.make(initialState)
+      const result = yield* provided(
+        state,
+        ModelsDev.Service.use((s) => s.get()),
+      )
+      expect(result).toEqual(fixture2)
+      expect((yield* Ref.get(state)).calls).toEqual([])
+    }),
+  )
+
+  it.live("refresh(true) is a no-op and leaves the disk untouched", () =>
+    Effect.gen(function* () {
+      yield* writeCache(fixture)
+      const state = yield* Ref.make({ ...initialState, body: JSON.stringify(fixture2) })
+      yield* provided(
+        state,
+        Effect.gen(function* () {
+          const svc = yield* ModelsDev.Service
+          yield* svc.refresh(true)
+          return yield* svc.get()
+        }),
+      )
+      expect((yield* Ref.get(state)).calls).toEqual([])
+      expect(yield* Effect.promise(() => readFile(cacheFile, "utf8"))).toBe(JSON.stringify(fixture))
+    }),
+  )
+
+  it.live("only starts the background refresh loop for a configured mirror", () =>
+    Effect.gen(function* () {
+      yield* writeCache(fixture, Date.now() - 60 * 60 * 1000)
+      const callsUntil = (state: Ref.Ref<MockState>) =>
+        Effect.gen(function* () {
+          for (let i = 0; i < 200 && (yield* Ref.get(state)).calls.length === 0; i++) yield* Effect.sleep(10)
+          return (yield* Ref.get(state)).calls.length
+        })
+      const quiet = yield* Ref.make(initialState)
+      yield* provided(
+        quiet,
+        Effect.gen(function* () {
+          yield* ModelsDev.Service
+          yield* Effect.sleep(200)
+        }),
+      )
+      expect((yield* Ref.get(quiet)).calls).toEqual([])
+
+      Flag.OPENCODE_MODELS_URL = MIRROR
+      const busy = yield* Ref.make(initialState)
+      yield* provided(
+        busy,
+        Effect.gen(function* () {
+          yield* ModelsDev.Service
+          return yield* callsUntil(busy)
+        }),
+      )
+      expect((yield* Ref.get(busy)).calls.length).toBeGreaterThan(0)
     }),
   )
 })

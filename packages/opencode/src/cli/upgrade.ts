@@ -7,7 +7,10 @@ import { GlobalBus } from "@/bus/global"
 
 export async function upgrade() {
   const config = await AppRuntime.runPromise(Config.Service.use((cfg) => cfg.getGlobal()))
-  if (config.autoupdate === false || Flag.OPENCODE_DISABLE_AUTOUPDATE) return
+  // Updating replaces this binary with the upstream release and reaches GitHub,
+  // npm and Homebrew, so it only runs when the user opted in.
+  if (config.autoupdate !== true && config.autoupdate !== "notify") return
+  if (Flag.OPENCODE_DISABLE_AUTOUPDATE) return
   const method = await Installation.method()
   const latest = await Installation.latest(method).catch(() => {})
   if (!latest) return

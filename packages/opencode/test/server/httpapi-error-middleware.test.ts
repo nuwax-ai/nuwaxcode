@@ -5,6 +5,7 @@ import { ConfigErrorV1 } from "@opencode-ai/core/v1/config/error"
 import { Effect, Layer } from "effect"
 import { HttpClient, HttpClientRequest, HttpRouter } from "effect/unstable/http"
 import { errorLayer } from "../../src/server/routes/instance/httpapi/middleware/error"
+import { Provider } from "../../src/provider/provider"
 import { NotFoundError } from "../../src/storage/storage"
 import { testEffect } from "../lib/effect"
 
@@ -80,6 +81,22 @@ describe("HttpApi error middleware", () => {
       })
       expect(serialized).toContain("/tmp/opencode.json")
       expect(serialized).toContain("anthropic")
+    }),
+  )
+
+  it.live("returns a missing model configuration as a structured client error", () =>
+    Effect.gen(function* () {
+      yield* HttpRouter.add(
+        "GET",
+        "/no-model",
+        Effect.die(new Provider.NoProvidersError({ message: "没有可用的模型" })),
+      ).pipe(Layer.provide(errorLayer), HttpRouter.serve, Layer.build)
+
+      const response = yield* HttpClientRequest.get("/no-model").pipe(HttpClient.execute)
+      const body = yield* response.json
+
+      expect(response.status).toBe(400)
+      expect(body).toEqual({ name: "ProviderNoProvidersError", data: { message: "没有可用的模型" } })
     }),
   )
 

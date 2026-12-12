@@ -1234,6 +1234,70 @@ describe("ACP service sessions", () => {
     )
     expect(error.code).toBe(-32603)
   })
+
+  it("omits placeholder unknown/unknown model and surfaces provider-unavailable message", async () => {
+    const creates: unknown[] = []
+    const prompts: unknown[] = []
+    const service = ACPService.make({
+      sdk: {
+        config: {
+          providers: () => Promise.resolve({ data: { providers: [], default: {} } }),
+          get: () => Promise.resolve({ data: {} }),
+        },
+        app: {
+          agents: () => Promise.resolve({ data: [{ name: "build", mode: "primary", permission: [], options: {} }] }),
+          skills: () => Promise.resolve({ data: [] }),
+        },
+        command: {
+          list: () => Promise.resolve({ data: [] }),
+        },
+        session: {
+          create: (input: unknown) => {
+            creates.push(input)
+            return Promise.resolve({ data: { id: "ses_empty" } })
+          },
+          list: () => Promise.resolve({ data: [] }),
+          prompt: (input: unknown) => {
+            prompts.push(input)
+            return Promise.reject(
+              new Error("没有可用的模型：尚未配置任何模型提供方。", {
+                cause: {
+                  body: {
+                    name: "ProviderNoProvidersError",
+                    data: { message: "没有可用的模型：尚未配置任何模型提供方。" },
+                  },
+                },
+              }),
+            )
+          },
+        },
+        mcp: {
+          add: () => Promise.resolve({ data: {} }),
+        },
+      } as unknown as OpencodeClient,
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    const session = await Effect.runPromise(service.newSession({ cwd: "/workspace", mcpServers: [] }))
+    expect(session.models).toBeUndefined()
+    expect((creates[0] as { model?: unknown }).model).toBeUndefined()
+
+    const error = await Effect.runPromise(
+      service
+        .prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "hello" }] })
+        .pipe(Effect.mapError(ACPError.toRequestError), Effect.flip),
+    )
+    expect(prompts).toHaveLength(1)
+    expect((prompts[0] as { model?: unknown }).model).toBeUndefined()
+    expect(error.code).toBe(-32603)
+    expect(error.message).toContain("没有可用的模型")
+  })
 })
 
 function assistantInfo(

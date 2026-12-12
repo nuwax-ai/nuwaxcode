@@ -187,11 +187,15 @@ export function make(input: {
           {
             directory: params.cwd,
             ...(modeId ? { agent: modeId } : {}),
-            model: {
-              providerID: selected.providerID,
-              id: selected.modelID,
-              ...(variant ? { variant } : {}),
-            },
+            ...(isPlaceholderModel(selected)
+              ? {}
+              : {
+                  model: {
+                    providerID: selected.providerID,
+                    id: selected.modelID,
+                    ...(variant ? { variant } : {}),
+                  },
+                }),
           },
           { throwOnError: true },
         ),
@@ -525,6 +529,13 @@ export function make(input: {
       const modeId = current.modeId ?? (snapshot.availableModes.length > 0 ? snapshot.defaultModeID : undefined)
       const parts = promptContentToParts(params.prompt)
       const command = detectSlashCommand(parts)
+      // Omit the empty-catalog placeholder so the server surfaces ProviderNoProvidersError instead of looking up "unknown/unknown".
+      const model = isPlaceholderModel(selected)
+        ? undefined
+        : {
+            providerID: selected.providerID,
+            modelID: selected.modelID,
+          }
 
       if (!command) {
         // Build system prompt from session state (set during newSession from _meta.systemPrompt)
@@ -539,10 +550,7 @@ export function make(input: {
             input.sdk.session.prompt(
               {
                 sessionID: current.id,
-                model: {
-                  providerID: selected.providerID,
-                  modelID: selected.modelID,
-                },
+                ...(model ? { model } : {}),
                 ...(variant ? { variant } : {}),
                 parts,
                 ...(modeId ? { agent: modeId } : {}),
@@ -569,7 +577,7 @@ export function make(input: {
                 sessionID: current.id,
                 command: known.name,
                 arguments: command.args,
-                model: `${selected.providerID}/${selected.modelID}`,
+                ...(model ? { model: `${model.providerID}/${model.modelID}` } : {}),
                 ...(variant ? { variant } : {}),
                 ...(modeId ? { agent: modeId } : {}),
                 directory: current.cwd,
@@ -844,6 +852,10 @@ function selectDefaultModel(snapshot: Directory.Snapshot) {
   return { providerID: "unknown" as ProviderV2.ID, modelID: "unknown" as ModelV2.ID }
 }
 
+function isPlaceholderModel(ref: { providerID: ProviderV2.ID; modelID: ModelV2.ID }) {
+  return ref.providerID === "unknown" && ref.modelID === "unknown"
+}
+
 /**
  * 解析 session 的模型引用：引用在当前进程的 modelOptions 中存在则沿用（正常
  * 延续语义——用户为会话选定的模型）；不存在则回退当前默认模型。
@@ -1098,7 +1110,7 @@ function fromUnknownError(error: unknown, service?: string): Error {
   if (isAuthRequired(error)) {
     return new ACPError.AuthRequiredError({ providerId: findProviderID(error) })
   }
-  return new ACPError.ServiceFailureError({ safeMessage: "OpenCode service failure", service })
+  return ACPError.sessionFailure(error, service)
 }
 
 function isACPError(error: unknown): error is Error {

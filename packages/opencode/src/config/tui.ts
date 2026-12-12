@@ -229,8 +229,9 @@ export const layer = Layer.effect(
     const directory = yield* CurrentWorkingDirectory
     const npm = yield* Npm.Service
     const data = yield* loadState({ directory })
+    const dirs = Flag.OPENCODE_ENABLE_PLUGIN_INSTALL ? data.dirs : []
     const deps = yield* Effect.forEach(
-      data.dirs,
+      dirs,
       (dir) =>
         npm
           .install(dir, {

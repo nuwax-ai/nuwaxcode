@@ -4,15 +4,17 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/unstable/
 import { ChildProcess } from "effect/unstable/process"
 import { ChildProcessSpawner } from "effect/unstable/process/ChildProcessSpawner"
 import { CrossSpawnSpawner } from "../cross-spawn-spawner"
+import { Flag } from "../flag/flag"
 import { FSUtil } from "../fs-util"
 import { Global } from "../global"
 import { which } from "../util/which"
 
 export namespace RipgrepBinary {
-  const VERSION = "15.1.0"
+  // 15.2.0 is the first release shipping aarch64-unknown-linux-musl.
+  const VERSION = "15.2.0"
   const PLATFORM = {
     "arm64-darwin": { platform: "aarch64-apple-darwin", extension: "tar.gz" },
-    "arm64-linux": { platform: "aarch64-unknown-linux-gnu", extension: "tar.gz" },
+    "arm64-linux": { platform: "aarch64-unknown-linux-musl", extension: "tar.gz" },
     "x64-darwin": { platform: "x86_64-apple-darwin", extension: "tar.gz" },
     "x64-linux": { platform: "x86_64-unknown-linux-musl", extension: "tar.gz" },
     "arm64-win32": { platform: "aarch64-pc-windows-msvc", extension: "zip" },
@@ -94,6 +96,12 @@ export namespace RipgrepBinary {
 
             const target = path.join(Global.Path.bin, `rg${process.platform === "win32" ? ".exe" : ""}`)
             if (yield* fs.isFile(target).pipe(Effect.orDie)) return target
+
+            if (!Flag.OPENCODE_ENABLE_RIPGREP_DOWNLOAD) {
+              throw new Error(
+                `ripgrep was not found on this machine and downloading it is disabled. Install ripgrep ${VERSION} or newer, or set OPENCODE_ENABLE_RIPGREP_DOWNLOAD=1 to download it automatically.`,
+              )
+            }
 
             const platformKey = `${process.arch}-${process.platform}` as keyof typeof PLATFORM
             const config = PLATFORM[platformKey]

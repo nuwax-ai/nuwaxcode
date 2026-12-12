@@ -227,14 +227,12 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
     }),
     opencode: Effect.fnUntraced(function* (input: Info) {
       const env = yield* dep.env()
+      const configured = (yield* dep.config()).provider?.["opencode"]
       const hasKey = iife(() => {
         if (input.env.some((item) => env[item])) return true
         return false
       })
-      const ok =
-        hasKey ||
-        Boolean(yield* dep.auth(input.id)) ||
-        Boolean((yield* dep.config()).provider?.["opencode"]?.options?.apiKey)
+      const ok = hasKey || Boolean(yield* dep.auth(input.id)) || Boolean(configured?.options?.apiKey)
 
       if (!ok) {
         for (const [key, value] of Object.entries(input.models)) {
@@ -244,7 +242,8 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
       }
 
       return {
-        autoload: Object.keys(input.models).length > 0,
+        // Keyless use would send prompts to opencode.ai, so load it only when configured on purpose.
+        autoload: ok || Boolean(configured),
         options: ok ? {} : { apiKey: "public" },
       }
     }),
@@ -1172,7 +1171,9 @@ export class InitError extends Schema.TaggedErrorClass<InitError>()("ProviderIni
   }
 }
 
-export class NoProvidersError extends Schema.TaggedErrorClass<NoProvidersError>()("ProviderNoProvidersError", {}) {
+export class NoProvidersError extends Schema.TaggedErrorClass<NoProvidersError>()("ProviderNoProvidersError", {
+  message: Schema.String,
+}) {
   static isInstance(input: unknown): input is NoProvidersError {
     return input instanceof NoProvidersError
   }
@@ -1180,6 +1181,7 @@ export class NoProvidersError extends Schema.TaggedErrorClass<NoProvidersError>(
 
 export class NoModelsError extends Schema.TaggedErrorClass<NoModelsError>()("ProviderNoModelsError", {
   providerID: ProviderV2.ID,
+  message: Schema.String,
 }) {
   static isInstance(input: unknown): input is NoModelsError {
     return input instanceof NoModelsError
@@ -2001,9 +2003,17 @@ export const layer = Layer.effect(
       }
 
       const provider = Object.values(s.providers).find((p) => !cfg.provider || Object.keys(cfg.provider).includes(p.id))
-      if (!provider) return yield* new NoProvidersError()
+      if (!provider)
+        return yield* new NoProvidersError({
+          message:
+            "没有可用的模型：尚未配置任何模型提供方。请在 opencode.json 的 provider 中配置模型与 baseURL、apiKey，或通过环境变量提供已有提供方的凭据。",
+        })
       const [model] = sort(Object.values(provider.models))
-      if (!model) return yield* new NoModelsError({ providerID: provider.id })
+      if (!model)
+        return yield* new NoModelsError({
+          providerID: provider.id,
+          message: `提供方 "${provider.id}" 下没有可用模型，请检查 opencode.json 中该提供方的 models 配置。`,
+        })
       return {
         providerID: provider.id,
         modelID: model.id,

@@ -65,6 +65,24 @@ describe("acp.error", () => {
     expect(serialized).not.toContain("stack")
   })
 
+  test("forwards the reason when the backing session has no model configured", () => {
+    const body = { name: "ProviderNoProvidersError", data: { message: "没有可用的模型" } }
+    const errors = [body, new Error("没有可用的模型", { cause: { body, status: 400 } })]
+
+    for (const error of errors) {
+      const requestError = ACPError.toRequestError(ACPError.sessionFailure(error, "session"))
+      expect(requestError.code).toBe(-32603)
+      expect(requestError.message).toBe("Internal error: 没有可用的模型")
+      expect(requestError.data).toEqual({ service: "session" })
+    }
+  })
+
+  test("keeps the generic message for other session failures", () => {
+    const requestError = ACPError.toRequestError(ACPError.sessionFailure(new Error("sk-ant-secret"), "session"))
+
+    expect(requestError.message).toBe("Internal error: OpenCode service failure")
+  })
+
   test("isPaymentRelatedApiError detects billing vs rate-limit failures", () => {
     expect(ACPError.isPaymentRelatedApiError({ statusCode: 402 })).toBe(true)
     expect(ACPError.isPaymentRelatedApiError({ statusCode: 402, responseBody: undefined })).toBe(true)

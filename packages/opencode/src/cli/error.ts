@@ -19,6 +19,20 @@ function stringField(input: Record<string, unknown>, key: string): string | unde
   return typeof input[key] === "string" ? input[key] : undefined
 }
 
+// ProviderNoProvidersError / ProviderNoModelsError carry their user-facing reason.
+export function providerUnavailable(input: unknown): { name: string; message: string } | undefined {
+  if (input instanceof Error && isRecord(input.cause) && "body" in input.cause) {
+    return providerUnavailable(input.cause.body)
+  }
+  if (!isRecord(input)) return undefined
+  for (const name of ["ProviderNoProvidersError", "ProviderNoModelsError"]) {
+    const data = configData(input, name)
+    const message = data && stringField(data, "message")
+    if (message) return { name, message }
+  }
+  return undefined
+}
+
 function configIssues(input: Record<string, unknown>): ConfigIssue[] {
   return Array.isArray(input.issues)
     ? input.issues.filter((issue): issue is ConfigIssue => {
@@ -74,6 +88,10 @@ export function FormatError(input: unknown): string | undefined {
   if (providerInit) {
     return `Failed to initialize provider "${stringField(providerInit, "providerID")}". Check credentials and configuration.`
   }
+
+  // ProviderNoProvidersError / ProviderNoModelsError: { message: string }
+  const unavailable = providerUnavailable(input)
+  if (unavailable) return unavailable.message
 
   // ConfigJsonError: { path: string, message?: string }
   const configJson = configData(input, "ConfigJsonError")

@@ -1,9 +1,10 @@
-import { expect } from "bun:test"
+import { expect, mock } from "bun:test"
 import path from "path"
 import { pathToFileURL } from "url"
 import { Effect, Layer } from "effect"
 import { FSUtil } from "@opencode-ai/core/fs-util"
 import { Global } from "@opencode-ai/core/global"
+import { Npm } from "@opencode-ai/core/npm"
 import { Config } from "@/config/config"
 import { ConfigPlugin } from "@/config/plugin"
 import { CurrentWorkingDirectory } from "@/config/tui-cwd"
@@ -787,6 +788,40 @@ it.instance("deduplicates tuple plugin specs by name with higher precedence winn
           source: path.join(test.directory, "tui.json"),
         },
       ])
+    }),
+  ),
+)
+
+const waitForPluginDependencies = (directory: string, install: Npm.Interface["install"]) =>
+  TuiConfig.Service.use((svc) => svc.waitForDependencies()).pipe(
+    Effect.provide(
+      TuiConfig.layer.pipe(
+        Layer.provide(Layer.mock(Npm.Service, { install })),
+        Layer.provide(Layer.succeed(CurrentWorkingDirectory, directory)),
+        Layer.provide(FSUtil.defaultLayer),
+      ),
+    ),
+  )
+
+it.instance("installs plugin dependencies into .opencode only when opted in", () =>
+  withCleanState(
+    Effect.gen(function* () {
+      const fs = yield* FSUtil.Service
+      const test = yield* TestInstance
+      const local = path.join(test.directory, ".opencode")
+      yield* fs.makeDirectory(local, { recursive: true })
+      yield* fs.writeJson(path.join(local, "tui.json"), { plugin: ["acme-plugin@1.0.0"] })
+
+      const install: Npm.Interface["install"] = () => Effect.void
+      const off = mock(install)
+      yield* waitForPluginDependencies(test.directory, off)
+      expect(off).not.toHaveBeenCalled()
+
+      const on = mock(install)
+      yield* withEnv("OPENCODE_ENABLE_PLUGIN_INSTALL", "1", waitForPluginDependencies(test.directory, on))
+      expect(on).toHaveBeenCalledTimes(1)
+      expect(on.mock.calls[0][0]).toBe(local)
+      expect(on.mock.calls[0][1]?.add[0]?.name).toBe("@opencode-ai/plugin")
     }),
   ),
 )

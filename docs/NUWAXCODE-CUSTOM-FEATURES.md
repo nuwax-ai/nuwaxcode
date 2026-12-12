@@ -117,13 +117,16 @@
 | `OPENCODE_API_KEY` | `src/provider/provider.ts` | 自定义 API Key |
 | `OPENCODE_LOG_DIR` | `src/config/config.ts` | 日志目录 |
 | `NUWAX_AGENT_SANDBOX_CONFIG` | `src/sandbox/env.ts` | 沙箱配置 JSON |
-| `OPENCODE_MODELS_URL` | `src/provider/models.ts` | 自定义模型列表 URL |
-| `OPENCODE_MODELS_PATH` | `src/provider/models.ts` | 自定义模型列表本地路径 |
+| `OPENCODE_MODELS_URL` | `packages/core/src/models-dev.ts` | 自定义模型列表 URL。只有设置了它才会从网络刷新模型目录，可用于内网镜像 |
+| `OPENCODE_MODELS_PATH` | `packages/core/src/models-dev.ts` | 自定义模型列表本地路径 |
+| `OPENCODE_ENABLE_PLUGIN_INSTALL` | `packages/core/src/flag/flag.ts` | 默认关闭。开启后启动时把 `@opencode-ai/plugin` 安装到各配置目录（访问 npm registry） |
+| `OPENCODE_ENABLE_PARSER_DOWNLOAD` | `packages/core/src/flag/flag.ts` | 默认关闭。开启后 TUI 从 GitHub 下载 tree-sitter 语法用于代码块高亮 |
+| `OPENCODE_ENABLE_RIPGREP_DOWNLOAD` | `packages/core/src/flag/flag.ts` | 默认关闭。开启后机器上没有 `rg` 时从 GitHub 下载 ripgrep |
 | `OPENCODE_CONFIG_CONTENT` | `src/config/config.ts` | JSON 格式的内联配置（mcp/permission 等）。nuwaxcode 路径下**不含 provider 块**——provider/model 由 nuwaxcode 从 `OPENCODE_MODEL` 注册（见下） |
 
 ### 模型下发流程（4 处自定义，易丢失，合并时必查）
 
-**作用**：nuwaclaw 通过 `OPENCODE_MODEL` 下发引擎模型（如 `openai-compatible/glm-5`）。完整链路（选模型 + 执行）由 4 处自定义改动组成，缺一不可——丢失任一会回退 `opencode/big-pickle` 或执行报 `Internal error: OpenCode service failure`。upstream v1.17.4 sync 曾一次性冲掉全部 4 处。
+**作用**：nuwaclaw 通过 `OPENCODE_MODEL` 下发引擎模型（如 `openai-compatible/glm-5`）。完整链路（选模型 + 执行）由 4 处自定义改动组成，缺一不可——丢失任一会报 `没有可用的模型：尚未配置任何模型提供方`（2026-12-12 之前是回退 `opencode/big-pickle`，见第 12 节）或执行报 `Internal error: OpenCode service failure`。upstream v1.17.4 sync 曾一次性冲掉全部 4 处。
 
 > 前提：nuwaclaw nuwaxcode 路径下发的是原始 model（无 `provider/` 前缀）+ `OPENCODE_CONFIG_CONTENT` 不含 provider 块，故 provider/model 注册必须在 nuwaxcode 侧完成。
 
@@ -131,9 +134,9 @@
 
 | 文件 | 改动 | 丢失症状 |
 |------|------|----------|
-| `src/config/config.ts` | `loadInstanceState` 末尾：`OPENCODE_MODEL` 覆盖 `result.model` + 注册 `result.provider[pid].models[mid]` | 选模型回退 big-pickle / 执行 service failure |
+| `src/config/config.ts` | `loadInstanceState` 末尾：`OPENCODE_MODEL` 覆盖 `result.model` + 注册 `result.provider[pid].models[mid]` | 选模型报“没有可用的模型” / 执行 service failure |
 | `src/provider/provider.ts` | `custom()` 含 `openai-compatible` / `anthropic-compatible` loader（从 env autoload + getModel） | provider 不实例化 |
-| `src/acp/service.ts` | `defaultModelFromConfig` 信任 configured 优先返回（v1.2.0 行为） | 选模型回退 big-pickle |
+| `src/acp/service.ts` | `defaultModelFromConfig` 信任 configured 优先返回（v1.2.0 行为） | 选模型报“没有可用的模型” |
 
 **合并检查清单**：
 - [ ] `config.ts` 末尾同时设 `result.model` + 注册 `provider[pid].models[mid]`
@@ -163,6 +166,23 @@
 | UI theme | 8 | 主题颜色/样式微调 |
 | SDK gen | 3 | SDK 重新生成的类型文件 |
 | bun.lock | 1 | lockfile 差异（registry URL、hoisting） |
+
+## 12. 默认零第三方网络请求（政企版，2026-12-12）
+
+上游在启动和运行时会主动访问 models.dev、registry.npmjs.org、GitHub、opencode.ai，政企环境不允许。下面 6 处改动把默认行为改成零外联，需要联网的行为都改成显式开关。合并上游后逐项核对。
+
+| 行为 | 上游默认 | nuwaxcode 默认 | 改动位置 | 重新开启 |
+|------|----------|---------------|----------|----------|
+| 刷新 models.dev 模型目录 | 读缓存，之后每小时刷新 | 只用编译期内嵌快照（设了 `OPENCODE_MODELS_PATH` 则读该文件） | `packages/core/src/models-dev.ts` | 设置 `OPENCODE_MODELS_URL` 指向内网镜像 |
+| 启动时把 `@opencode-ai/plugin` 装进各配置目录 | 每次启动后台 npm install | 不安装 | `packages/opencode/src/config/config.ts`、`config/tui.ts` | `OPENCODE_ENABLE_PLUGIN_INSTALL=1` |
+| 无凭据时加载 `opencode` 提供方 | 自动加载免费模型，默认模型落到 `opencode/big-pickle`（请求发往 opencode.ai） | 不加载；没有可用模型时 `ProviderNoProvidersError` 报中文原因 | `packages/opencode/src/provider/provider.ts` | 给 `opencode` 配 apiKey、凭据或 `provider` 配置块 |
+| TUI 启动约 1 秒后检查更新 | 开启（`autoupdate` 不写视为开启），检查和安装的都是上游 opencode | 关闭 | `packages/opencode/src/cli/upgrade.ts` | 配置 `autoupdate: true` 或 `"notify"` |
+| TUI 代码块高亮从 GitHub 下载 tree-sitter wasm | 注册后按需下载 | 不注册（markdown / js / ts 用内置 parser，不受影响） | `packages/tui/src/parsers-config.ts` | `OPENCODE_ENABLE_PARSER_DOWNLOAD=1` |
+| 机器上没有 `rg` 时从 GitHub 下载 ripgrep | 自动下载 | 直接报错，提示安装或开开关 | `packages/core/src/ripgrep/binary.ts` | `OPENCODE_ENABLE_RIPGREP_DOWNLOAD=1` |
+
+另外 arm64 Linux 的 ripgrep 改用 musl 静态版，并同步将内置下载版本从 15.1.0 升到 15.2.0（15.1.0 没有 `aarch64-unknown-linux-musl` 资产，上游原用 glibc 版在 Alpine 上下载后跑不起来）。
+
+没有改动、仍然由用户配置触发的联网行为：LSP / formatter 下载（配置里启用才会发生）、用户配置的 MCP server 和外部插件、`opencode auth login` 这类显式命令、agent 自己调用 webfetch（websearch 工具只在启用 exa / parallel 或使用 `opencode` 提供方时才注册）。
 
 ---
 

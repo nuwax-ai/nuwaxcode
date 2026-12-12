@@ -1,6 +1,7 @@
 import { RequestError } from "@agentclientprotocol/sdk"
 import type { AssistantMessage } from "@opencode-ai/sdk/v2"
 import { Schema } from "effect"
+import { providerUnavailable } from "@/cli/error"
 
 export class SessionNotFoundError extends Schema.TaggedErrorClass<SessionNotFoundError>()("ACPSessionNotFoundError", {
   sessionId: Schema.String,
@@ -92,6 +93,12 @@ export function toRequestError(error: Error) {
 
 export function fromUnknownDefect(_defect: unknown, safeMessage = "Internal service failure") {
   return new ServiceFailureError({ safeMessage })
+}
+
+// Only the "no model configured" reason is user-facing; other failures keep the generic message.
+export function sessionFailure(error: unknown, service?: string) {
+  const unavailable = providerUnavailable(error)
+  return new ServiceFailureError({ service, safeMessage: unavailable?.message ?? "OpenCode service failure" })
 }
 
 /**

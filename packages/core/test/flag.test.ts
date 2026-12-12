@@ -45,3 +45,37 @@ describe("Flag.OPENCODE_FORCE_INPUT_MODALITIES", () => {
     expect(Flag.OPENCODE_FORCE_INPUT_MODALITIES).toEqual(["image", "text"])
   })
 })
+
+describe("network opt-in switches", () => {
+  const keys = [
+    ["OPENCODE_ENABLE_PLUGIN_INSTALL", () => Flag.OPENCODE_ENABLE_PLUGIN_INSTALL],
+    ["OPENCODE_ENABLE_PARSER_DOWNLOAD", () => Flag.OPENCODE_ENABLE_PARSER_DOWNLOAD],
+    ["OPENCODE_ENABLE_RIPGREP_DOWNLOAD", () => Flag.OPENCODE_ENABLE_RIPGREP_DOWNLOAD],
+  ] as const
+  const originals: Record<string, string | undefined> = {}
+
+  beforeEach(() => {
+    for (const [key] of keys) originals[key] = process.env[key]
+  })
+  afterEach(() => {
+    for (const [key] of keys) {
+      if (originals[key] === undefined) delete process.env[key]
+      else process.env[key] = originals[key]
+    }
+  })
+
+  test.each(keys)("%s is off by default", (key, read) => {
+    delete process.env[key]
+    expect(read()).toBe(false)
+  })
+
+  test.each(keys)("%s turns on from the environment at access time", (key, read) => {
+    delete process.env[key]
+    process.env[key] = "1"
+    expect(read()).toBe(true)
+    process.env[key] = "true"
+    expect(read()).toBe(true)
+    process.env[key] = "0"
+    expect(read()).toBe(false)
+  })
+})
