@@ -58,7 +58,7 @@ export const projectCopyHandlers = HttpApiBuilder.group(InstanceHttpApi, "projec
       if (!fallback) return Slug.create()
       const model = titleAgent.model
         ? yield* provider.getModel(titleAgent.model.providerID, titleAgent.model.modelID)
-        : ((yield* provider.getSmallModel(fallback.providerID)) ??
+        : ((yield* provider.getSmallModel(fallback.providerID, fallback.modelID)) ??
           (yield* provider.getModel(fallback.providerID, fallback.modelID)))
       const sessionID = SessionID.descending()
       const result = yield* llm

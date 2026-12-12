@@ -409,6 +409,88 @@ it.instance(
 )
 
 it.instance(
+  "getSmallModel does not pick a public catalog model in mixed custom-endpoint model configs",
+  Effect.gen(function* () {
+    yield* set("OPENAI_API_KEY", "intranet-openai-key")
+    const small = yield* Provider.use.getSmallModel(ProviderV2.ID.openai)
+    expect(small).toBeUndefined()
+  }),
+  {
+    config: {
+      model: "openai/gpt-5.5",
+      provider: {
+        openai: {
+          models: {
+            "gpt-5.5": { provider: { api: "http://127.0.0.1:18432/v1" } },
+            "gpt-5.4": { name: "GPT 5.4" },
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "gitlab configured with an intranet instanceUrl skips expired gitlab.com OAuth refresh",
+  Effect.gen(function* () {
+    const { requests } = yield* recordRequests
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      gitlab: { type: "oauth", refresh: "stale-rt", access: "stale-at", expires: 1 },
+    })
+
+    const providers = yield* list
+    const gitlab = providers[ProviderV2.ID.make("gitlab")]
+
+    expect(requests).toEqual([])
+    expect(gitlab).toBeDefined()
+    expect(gitlab.options.instanceUrl).toBe("http://127.0.0.1:18432")
+    expect(gitlab.options.apiKey).toBe("intranet-gitlab-key")
+  }),
+  {
+    config: {
+      provider: {
+        gitlab: {
+          options: { instanceUrl: "http://127.0.0.1:18432", apiKey: "intranet-gitlab-key" },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "stored Copilot login does not query api.githubcopilot.com when no provider is configured",
+  Effect.gen(function* () {
+    const { urls } = yield* recordFetch
+    yield* seedCopilotLogin
+
+    yield* list
+
+    expect(urls).toEqual([])
+  }),
+)
+
+it.instance(
+  "OPENAI_BASE_URL pointing at a gateway skips stored openai OAuth dummy key and sends OPENAI_API_KEY",
+  Effect.gen(function* () {
+    const { requests } = yield* recordRequests
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      openai: { type: "oauth", refresh: "stale-rt", access: "stale-at", expires: 0 },
+    })
+    yield* set("OPENAI_BASE_URL", "http://127.0.0.1:18432/v1")
+    yield* set("OPENAI_API_KEY", "intranet-openai-key")
+
+    const svc = yield* Provider.Service
+    const model = yield* svc.getModel(ProviderV2.ID.openai, ModelV2.ID.make("gpt-5.4"))
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(requests.length).toBeGreaterThan(0)
+    expect(requests.every((r) => r.url.startsWith("http://127.0.0.1:18432/v1/"))).toBe(true)
+    expect(requests.every((r) => r.authorization === "Bearer intranet-openai-key")).toBe(true)
+  }),
+)
+
+it.instance(
   "stored Copilot login does not query api.githubcopilot.com when config targets an intranet provider",
   Effect.gen(function* () {
     const { urls } = yield* recordFetch

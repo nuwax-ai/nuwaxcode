@@ -239,7 +239,7 @@ export function make(input: {
     )
     const restored = restoreFromMessages(messages.map((item) => item.info))
     // 切模型重建进程后 session 旧模型引用可能已不在新进程注册表中——回退当前默认
-    const { model, fellBack } = resolveModel(restored.model, snapshot)
+    const { model, fellBack } = resolveRestoredModel(restored.model, snapshot)
     const state = yield* session.load({
       id: params.sessionId,
       cwd: params.cwd,
@@ -325,7 +325,7 @@ export function make(input: {
     )
     const restored = restoreFromMessages(messages.map((item) => item.info))
     // 切模型重建进程后 session 旧模型引用可能已不在新进程注册表中——回退当前默认
-    const { model, fellBack } = resolveModel(restored.model, snapshot)
+    const { model, fellBack } = resolveRestoredModel(restored.model, snapshot)
     const state = yield* session.load({
       id: params.sessionId,
       cwd: params.cwd,
@@ -395,7 +395,7 @@ export function make(input: {
     )
     const restored = restoreFromMessages(messages.map((item) => item.info))
     // 切模型重建进程后 session 旧模型引用可能已不在新进程注册表中——回退当前默认
-    const { model, fellBack } = resolveModel(restored.model, snapshot)
+    const { model, fellBack } = resolveRestoredModel(restored.model, snapshot)
     const state = yield* session.load({
       id: forked.id,
       cwd: params.cwd,
@@ -519,7 +519,7 @@ export function make(input: {
     prompt: Effect.fn("ACP.prompt")(function* (params: PromptRequest) {
       const current = yield* session.get(params.sessionId)
       const snapshot = yield* directorySnapshot(current.cwd)
-      const { model: selected, fellBack } = resolveModel(current.model, snapshot)
+      const { model: selected, fellBack } = resolveActiveModel(current.model, snapshot)
       if (!current.model || fellBack) {
         // 首次或旧引用失效（切模型重建）：把 session 引用切到当前生效模型，
         // 后续 prompt 不再走回退分支
@@ -796,13 +796,20 @@ async function loadDirectorySnapshot(sdk: OpencodeClient, directory: string) {
       ProviderV2.ID,
       Provider.Info
     >
-    const configuredModel = configResponse?.data?.model
+    const configuredModelRaw = configResponse?.data?.model
+    const configuredModel = configuredModelRaw ? Provider.parseModel(configuredModelRaw) : undefined
     const declared = Object.keys(configResponse?.data?.provider ?? {})
     const configuredProviders = Array.from(
-      new Set([...declared, ...(configuredModel ? [Provider.parseModel(configuredModel).providerID] : [])]),
+      new Set([...declared, ...(configuredModel ? [configuredModel.providerID] : [])]),
     ).map((id) => ProviderV2.ID.make(id))
+    const customEndpointModels = Directory.customEndpointModelsFromConfig(
+      configResponse?.data?.provider as Record<
+        string,
+        { api?: string; options?: Record<string, unknown>; models?: Record<string, { provider?: { api?: string } }> }
+      >,
+    )
     const defaultModelStarted = performance.now()
-    const defaultModel = defaultModelFromConfig(configuredModel, providers, declared)
+    const defaultModel = defaultModelFromConfig(configuredModelRaw, providers, declared, customEndpointModels)
     ACPProfile.duration("acp.directory.defaultModel.resolve", defaultModelStarted, { configured: !!defaultModel })
     const modes = agents
       .filter((agent) => agent.mode !== "subagent" && agent.hidden !== true)
@@ -831,7 +838,9 @@ async function loadDirectorySnapshot(sdk: OpencodeClient, directory: string) {
       defaultModeID: agents.find((agent) => agent.mode === "primary" && agent.hidden !== true)?.name ?? "build",
       commands: commands.toSorted((a, b) => a.name.localeCompare(b.name)),
       ...(defaultModel ? { defaultModel } : {}),
+      ...(configuredModel ? { configuredModel } : {}),
       ...(configuredProviders.length ? { configuredProviders } : {}),
+      ...(Object.keys(customEndpointModels).length ? { customEndpointModels } : {}),
     })
   })
 }
@@ -844,6 +853,7 @@ function defaultModelFromConfig(
   configuredModel: string | undefined,
   providers: Record<ProviderV2.ID, Provider.Info>,
   declared: readonly string[],
+  customEndpointModels: Readonly<Record<string, readonly string[]>> = {},
 ): Directory.DefaultModel | undefined {
   const configured = configuredModel ? Provider.parseModel(configuredModel) : undefined
   // 直接信任 config 下发的模型（v1.2.0 行为）：provider 由 custom loader 从 env 按需实例化，
@@ -859,7 +869,12 @@ function defaultModelFromConfig(
   // First-session ACP startup must not scan historical sessions just to infer
   // a default. Configured model, then sorted best model keep the protocol
   // response deterministic without extra session/message reads.
-  const best = Provider.sort(candidates.flatMap((provider) => Object.values(provider.models)))[0]
+  const best = Provider.sort(
+    candidates.flatMap((provider) => {
+      const restricted = customEndpointModels[provider.id]
+      return Object.values(provider.models).filter((model) => !restricted || restricted.includes(model.id))
+    }),
+  )[0]
   if (best) return { providerID: best.providerID, modelID: best.id }
   // No declared provider has a model: leave the choice to the server, which reports why.
   if (declared.length) return placeholderModel()
@@ -876,28 +891,48 @@ function isPlaceholderModel(ref: { providerID: ProviderV2.ID; modelID: ModelV2.I
   return ref.providerID === "unknown" && ref.modelID === "unknown"
 }
 
+function sameModel(
+  a: { providerID: ProviderV2.ID; modelID: ModelV2.ID } | undefined,
+  b: { providerID: ProviderV2.ID; modelID: ModelV2.ID } | undefined,
+) {
+  return Boolean(a && b && a.providerID === b.providerID && a.modelID === b.modelID)
+}
+
 /**
- * 解析 session 的模型引用：引用在当前进程的 modelOptions 中存在则沿用（正常
- * 延续语义——用户为会话选定的模型）；不存在则回退当前默认模型。
- *
- * 触发场景：agent_runner 侧重切模型（model id 变化）会重建 agent 进程，新进程
- * 只注册新模型；而 session DB 持久化了旧模型引用（如 deepseek-v4-flash），
- * prompt 时 SessionPrompt.getModel 解析不到 → ProviderModelNotFoundError。
- * 回退到新进程的默认模型正是"切换模型"的语义。
+ * 恢复历史会话（load/resume/fork）时解析模型引用：配置显式指定了 model、provider
+ * 或单模型自定义端点时，旧会话里指向其他模型/提供方的引用回退当前默认模型，防止继续向公网发送请求。
  */
-function resolveModel(
+function resolveRestoredModel(
   ref: { providerID: ProviderV2.ID; modelID: ModelV2.ID } | undefined,
   snapshot: Directory.Snapshot,
 ) {
   if (!ref) return { model: selectDefaultModel(snapshot), fellBack: false }
-  // Once config declares providers or pins a model, restoring an old session must not
-  // stay on an undeclared provider (e.g. a leftover OpenCode Zen login).
+  if (snapshot.configuredModel && !sameModel(ref, snapshot.configuredModel)) {
+    return { model: selectDefaultModel(snapshot), fellBack: true }
+  }
   if (snapshot.configuredProviders?.length && !snapshot.configuredProviders.includes(ref.providerID)) {
     return { model: selectDefaultModel(snapshot), fellBack: true }
   }
-  const exists = snapshot.modelOptions.some(
-    (m) => m.providerID === ref.providerID && m.modelID === ref.modelID,
-  )
+  const restricted = snapshot.customEndpointModels?.[ref.providerID]
+  if (restricted && !restricted.includes(ref.modelID)) {
+    return { model: selectDefaultModel(snapshot), fellBack: true }
+  }
+  const exists = snapshot.modelOptions.some((m) => m.providerID === ref.providerID && m.modelID === ref.modelID)
+  if (exists) return { model: ref, fellBack: false }
+  return { model: selectDefaultModel(snapshot), fellBack: true }
+}
+
+/**
+ * 执行 prompt 时校验当前会话模型：会话启动/恢复后已由 resolveRestoredModel 规范化，
+ * 若用户在会话中通过 set_config_option / set_model 显式切换过模型，只要仍在可用列表中就必须遵守。
+ */
+function resolveActiveModel(
+  ref: { providerID: ProviderV2.ID; modelID: ModelV2.ID } | undefined,
+  snapshot: Directory.Snapshot,
+) {
+  if (!ref) return { model: selectDefaultModel(snapshot), fellBack: false }
+  if (sameModel(ref, snapshot.defaultModel)) return { model: ref, fellBack: false }
+  const exists = snapshot.modelOptions.some((m) => m.providerID === ref.providerID && m.modelID === ref.modelID)
   if (exists) return { model: ref, fellBack: false }
   return { model: selectDefaultModel(snapshot), fellBack: true }
 }

@@ -38,7 +38,33 @@ export type Snapshot = {
   readonly defaultModeID: string
   readonly availableCommands: readonly Command.Info[]
   readonly defaultModel?: DefaultModel
+  readonly configuredModel?: DefaultModel
   readonly configuredProviders?: readonly ProviderV2.ID[]
+  readonly customEndpointModels?: Readonly<Record<string, readonly string[]>>
+}
+
+type ProviderConfigLike = {
+  api?: string
+  options?: Record<string, unknown>
+  models?: Record<string, { provider?: { api?: string } }>
+}
+
+export function customEndpointModelsFromConfig(
+  providers?: Record<string, ProviderConfigLike>,
+): Record<string, string[]> {
+  const result: Record<string, string[]> = {}
+  for (const [id, cfg] of Object.entries(providers ?? {})) {
+    const hasProviderEndpoint =
+      (typeof cfg?.options?.baseURL === "string" && cfg.options.baseURL !== "") ||
+      (typeof cfg?.options?.instanceUrl === "string" && cfg.options.instanceUrl !== "") ||
+      (typeof cfg?.api === "string" && cfg.api !== "")
+    if (hasProviderEndpoint) continue
+    const models = Object.entries(cfg?.models ?? {})
+      .filter(([, model]) => typeof model?.provider?.api === "string" && model.provider.api !== "")
+      .map(([modelID]) => modelID)
+    if (models.length > 0) result[id] = models
+  }
+  return result
 }
 
 export interface LoaderInterface {
@@ -66,7 +92,9 @@ export const build = (input: {
   readonly defaultModeID: string
   readonly commands: readonly Command.Info[]
   readonly defaultModel?: DefaultModel
+  readonly configuredModel?: DefaultModel
   readonly configuredProviders?: readonly ProviderV2.ID[]
+  readonly customEndpointModels?: Readonly<Record<string, readonly string[]>>
 }): Snapshot => {
   const modelOptions = Provider.sort(
     Object.values(input.providers).flatMap((provider) =>
@@ -102,7 +130,11 @@ export const build = (input: {
       : (input.modes[0]?.id ?? input.defaultModeID),
     availableCommands: input.commands,
     ...(input.defaultModel ? { defaultModel: input.defaultModel } : {}),
+    ...(input.configuredModel ? { configuredModel: input.configuredModel } : {}),
     ...(input.configuredProviders?.length ? { configuredProviders: input.configuredProviders } : {}),
+    ...(input.customEndpointModels && Object.keys(input.customEndpointModels).length
+      ? { customEndpointModels: input.customEndpointModels }
+      : {}),
   }
 }
 
@@ -124,12 +156,11 @@ export const loaderLayer = Layer.effect(
             [agent.list(), agent.defaultInfo(), command.list(), provider.defaultModel().pipe(Effect.option)],
             { concurrency: "unbounded" },
           )
+          const configuredModel = cfg.model ? Provider.parseModel(cfg.model) : undefined
           const configuredProviders = Array.from(
-            new Set([
-              ...Object.keys(cfg.provider ?? {}),
-              ...(cfg.model ? [Provider.parseModel(cfg.model).providerID] : []),
-            ]),
+            new Set([...Object.keys(cfg.provider ?? {}), ...(configuredModel ? [configuredModel.providerID] : [])]),
           ).map((id) => ProviderV2.ID.make(id))
+          const customEndpointModels = customEndpointModelsFromConfig(cfg.provider)
           return build({
             directory,
             providers,
@@ -143,7 +174,9 @@ export const loaderLayer = Layer.effect(
             defaultModeID: defaultAgent.name,
             commands: commands.toSorted((a, b) => a.name.localeCompare(b.name)),
             ...(defaultModel._tag === "Some" ? { defaultModel: defaultModel.value } : {}),
+            ...(configuredModel ? { configuredModel } : {}),
             ...(configuredProviders.length ? { configuredProviders } : {}),
+            ...(Object.keys(customEndpointModels).length ? { customEndpointModels } : {}),
           })
         }).pipe(Effect.provideService(InstanceRef, ctx))
       }),

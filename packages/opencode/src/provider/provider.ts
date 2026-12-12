@@ -687,13 +687,24 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         discoverWorkflowModels,
       } = yield* Effect.promise(() => import("gitlab-ai-provider"))
 
-      const instanceUrl = (yield* dep.get("GITLAB_INSTANCE_URL")) || "https://gitlab.com"
+      const providerConfig = (yield* dep.config()).provider?.["gitlab"]
+      const configuredInstanceUrl =
+        typeof providerConfig?.options?.instanceUrl === "string" && providerConfig.options.instanceUrl !== ""
+          ? providerConfig.options.instanceUrl
+          : undefined
+      const instanceUrl = configuredInstanceUrl || (yield* dep.get("GITLAB_INSTANCE_URL")) || "https://gitlab.com"
 
       const auth = yield* dep.auth(input.id)
-      const apiKey = auth?.type === "oauth" ? auth.access : auth?.type === "api" ? auth.key : undefined
+      const customEndpoint = isCustomEndpoint("gitlab", instanceUrl, auth)
+      const configuredApiKey =
+        typeof providerConfig?.options?.apiKey === "string" && providerConfig.options.apiKey !== ""
+          ? providerConfig.options.apiKey
+          : undefined
+      const authKey =
+        auth?.type === "oauth" ? (customEndpoint ? undefined : auth.access) : auth?.type === "api" ? auth.key : undefined
+      const apiKey = configuredApiKey ?? authKey
       const token = apiKey ?? (yield* dep.get("GITLAB_TOKEN"))
 
-      const providerConfig = (yield* dep.config()).provider?.["gitlab"]
       const directory = yield* InstanceState.directory
 
       const aiGatewayHeaders = {
@@ -1203,7 +1214,10 @@ export interface Interface {
     providerID: ProviderV2.ID,
     query: string[],
   ) => Effect.Effect<{ providerID: ProviderV2.ID; modelID: string } | undefined>
-  readonly getSmallModel: (providerID: ProviderV2.ID) => Effect.Effect<Model | undefined>
+  readonly getSmallModel: (
+    providerID: ProviderV2.ID,
+    activeModelID?: ModelV2.ID,
+  ) => Effect.Effect<Model | undefined>
   readonly defaultModel: () => Effect.Effect<{ providerID: ProviderV2.ID; modelID: ModelV2.ID }, DefaultModelError>
 }
 
@@ -1233,6 +1247,17 @@ function officialOAuthOrigin(providerID: string, stored?: Auth.Info): string | u
     return `https://copilot-api.${domain}`
   }
   if (providerID === "digitalocean") return "https://inference.do-ai.run"
+  if (providerID === "gitlab") {
+    const enterprise = stored?.type === "oauth" ? stored.enterpriseUrl : undefined
+    return enterprise || "https://gitlab.com"
+  }
+  return undefined
+}
+
+function envBaseURL(providerID: string, envs: Record<string, string | undefined>): string | undefined {
+  if (providerID === "openai") return envs["OPENAI_BASE_URL"] || undefined
+  if (providerID === "xai") return envs["XAI_BASE_URL"] || undefined
+  if (providerID === "gitlab") return envs["GITLAB_INSTANCE_URL"] || undefined
   return undefined
 }
 
@@ -1253,11 +1278,27 @@ interface ConfiguredProvider {
   models?: Record<string, { provider?: { api?: string } }>
 }
 
-function providerConfiguredEndpoint(cfgProvider?: ConfiguredProvider): string | undefined {
+function providerConfiguredEndpoint(
+  cfgProvider?: ConfiguredProvider,
+  providerID?: string,
+  envs?: Record<string, string | undefined>,
+): string | undefined {
   const baseURL = cfgProvider?.options?.baseURL
   if (typeof baseURL === "string" && baseURL !== "") return baseURL
+  const instanceUrl = cfgProvider?.options?.instanceUrl
+  if (typeof instanceUrl === "string" && instanceUrl !== "") return instanceUrl
   if (typeof cfgProvider?.api === "string" && cfgProvider.api !== "") return cfgProvider.api
+  if (providerID && envs) return envBaseURL(providerID, envs)
   return undefined
+}
+
+function endpointOrigin(endpoint: string | undefined): string {
+  if (!endpoint) return ""
+  try {
+    return new URL(endpoint).origin
+  } catch {
+    return endpoint
+  }
 }
 
 function hasOnlyCustomModelEndpoints(providerID: string, cfgProvider?: ConfiguredProvider, stored?: Auth.Info): boolean {
@@ -1484,18 +1525,20 @@ export const layer = Layer.effect(
           return true
         }
 
+        const envs = yield* env.all()
         const configuredProviders = new Set<string>([
           ...Object.keys(cfg.provider ?? {}),
           ...(cfg.model ? [parseModel(cfg.model).providerID] : []),
           ...(cfg.small_model ? [parseModel(cfg.small_model).providerID] : []),
           ...(cfg.enabled_providers ?? []),
         ])
-        const hasScopedConfig = configuredProviders.size > 0
-        // Skip list-time remote discovery/refresh when config targets other providers or points this provider at a custom gateway.
+        // List-time remote model discovery and eager token refresh require the provider to be explicitly referenced
+        // in config and not redirected to a custom gateway (historical auth.json alone never authorizes background traffic).
         const allowRemoteDiscovery = (providerID: ProviderV2.ID, stored?: Auth.Info) => {
-          if (hasScopedConfig && !configuredProviders.has(providerID)) return false
+          if (!configuredProviders.has(providerID)) return false
           const cfgProvider = cfg.provider?.[providerID]
-          if (isCustomEndpoint(providerID, providerConfiguredEndpoint(cfgProvider), stored)) return false
+          if (isCustomEndpoint(providerID, providerConfiguredEndpoint(cfgProvider, providerID, envs), stored))
+            return false
           if (hasOnlyCustomModelEndpoints(providerID, cfgProvider, stored)) return false
           return true
         }
@@ -1512,7 +1555,15 @@ export const layer = Layer.effect(
           const provider = database[providerID]
           if (!provider) continue
           const pluginAuth = yield* auth.get(providerID).pipe(Effect.orDie)
-          if (!allowRemoteDiscovery(providerID, pluginAuth)) continue
+          // OpenAI's Codex models hook is local-only filtering; all other provider.models hooks can hit remote APIs.
+          if (providerID === ProviderV2.ID.openai) {
+            const cfgProvider = cfg.provider?.[providerID]
+            if (isCustomEndpoint(providerID, providerConfiguredEndpoint(cfgProvider, providerID, envs), pluginAuth))
+              continue
+            if (hasOnlyCustomModelEndpoints(providerID, cfgProvider, pluginAuth)) continue
+          } else if (!allowRemoteDiscovery(providerID, pluginAuth)) {
+            continue
+          }
 
           const hookProvider = cfg.provider?.[providerID]?.options
             ? { ...provider, options: mergeDeep(provider.options, cfg.provider[providerID].options) }
@@ -1633,7 +1684,6 @@ export const layer = Layer.effect(
         // nuwaxcode reuses OPENCODE_API_KEY for openai-compatible; require explicit provider config for opencode.ai.
         const explicitOnly = new Set(["opencode", "opencode-go"])
         // load env
-        const envs = yield* env.all()
         for (const [id, provider] of Object.entries(database)) {
           const providerID = ProviderV2.ID.make(id)
           if (!isProviderAllowed(providerID)) continue
@@ -1670,7 +1720,7 @@ export const layer = Layer.effect(
           if (!plugin.auth.loader) continue
           // GitLab's auth plugin refreshes OAuth tokens eagerly inside loader(); skip when not active.
           if (providerID === "gitlab" && stored.type === "oauth" && !allowRemoteDiscovery(providerID, stored)) continue
-          const configuredEndpoint = providerConfiguredEndpoint(cfg.provider?.[providerID])
+          const configuredEndpoint = providerConfiguredEndpoint(cfg.provider?.[providerID], providerID, envs)
           if (isCustomEndpoint(providerID, configuredEndpoint, stored)) continue
 
           const options = yield* Effect.promise(() =>
@@ -1848,9 +1898,10 @@ export const layer = Layer.effect(
           return url
         })
 
-        // Drop OAuth plugin fetch/dummy apiKey whenever the final resolved model endpoint points at a custom gateway.
+        // Drop OAuth plugin fetch/dummy apiKey whenever the final resolved model endpoint (or SDK env baseURL) points at a custom gateway.
         const oauthPatch = s.oauthPluginPatches[model.providerID]
-        if (oauthPatch && isCustomEndpoint(model.providerID, baseURL, oauthPatch.auth)) {
+        const effectiveEndpoint = baseURL || envBaseURL(model.providerID, envs)
+        if (oauthPatch && isCustomEndpoint(model.providerID, effectiveEndpoint, oauthPatch.auth)) {
           if (oauthPatch.fetch !== undefined && options["fetch"] === oauthPatch.fetch) {
             delete options["fetch"]
           }
@@ -2018,7 +2069,10 @@ export const layer = Layer.effect(
       return undefined
     })
 
-    const getSmallModel = Effect.fn("Provider.getSmallModel")(function* (providerID: ProviderV2.ID) {
+    const getSmallModel = Effect.fn("Provider.getSmallModel")(function* (
+      providerID: ProviderV2.ID,
+      activeModelID?: ModelV2.ID,
+    ) {
       const cfg = yield* config.get()
 
       if (cfg.small_model) {
@@ -2032,18 +2086,27 @@ export const layer = Layer.effect(
       const provider = s.providers[providerID]
       if (!provider) return undefined
 
+      const envs = yield* env.all()
       const cfgProvider = cfg.provider?.[providerID]
-      const configuredModels = Object.entries(cfgProvider?.models ?? {})
-      const customEndpointModelIDs = configuredModels
+      const providerEndpoint = providerConfiguredEndpoint(cfgProvider, providerID, envs)
+      const customEndpointModelIDs = Object.entries(cfgProvider?.models ?? {})
         .filter(([, model]) => typeof model.provider?.api === "string" && model.provider.api !== "")
         .map(([id]) => id)
-      // When only per-model custom endpoints are configured, do not pick an unconfigured public catalog model for titles.
-      const restrictToCustomEndpoints =
-        !providerConfiguredEndpoint(cfgProvider) &&
-        configuredModels.length > 0 &&
-        customEndpointModelIDs.length === configuredModels.length
 
-      if (!restrictToCustomEndpoints) {
+      const modelOrigin = (m: Model) =>
+        endpointOrigin(providerEndpoint || m.api.url || officialOAuthOrigin(providerID))
+
+      const activeModel = activeModelID ? provider.models[activeModelID] : undefined
+      // Never pick a small model on a different endpoint origin than the active model, or pick an
+      // unconfigured public catalog model when per-model custom endpoints are configured on this provider.
+      const restrictByActiveOrigin = Boolean(activeModel)
+      const restrictToCustomEndpoints = !providerEndpoint && customEndpointModelIDs.length > 0
+      const activeOrigin = activeModel ? modelOrigin(activeModel) : undefined
+      const defaultOrigin = endpointOrigin(providerEndpoint || officialOAuthOrigin(providerID))
+      const skipExperimental =
+        restrictToCustomEndpoints || (restrictByActiveOrigin && activeOrigin !== defaultOrigin)
+
+      if (!skipExperimental) {
         const experimental = yield* plugin.trigger<"experimental.provider.small_model">(
           "experimental.provider.small_model",
           { provider: toPublicInfo(provider) },
@@ -2058,9 +2121,12 @@ export const layer = Layer.effect(
         }
       }
 
-      const modelIDs = restrictToCustomEndpoints
-        ? customEndpointModelIDs.filter((id) => id in provider.models)
-        : Object.keys(provider.models)
+      let modelIDs = Object.keys(provider.models)
+      if (restrictByActiveOrigin) {
+        modelIDs = modelIDs.filter((id) => modelOrigin(provider.models[id]) === activeOrigin)
+      } else if (restrictToCustomEndpoints) {
+        modelIDs = customEndpointModelIDs.filter((id) => id in provider.models)
+      }
 
       const defaultPriority = [
         "claude-haiku-4-5",
@@ -2122,11 +2188,22 @@ export const layer = Layer.effect(
         }),
         Effect.catch(() => Effect.succeed([] as { providerID: ProviderV2.ID; modelID: ModelV2.ID }[])),
       )
+      const envs = yield* env.all()
       const declared = Object.keys(cfg.provider ?? {})
       const allowed = (provider: Info) => declared.length === 0 || declared.includes(provider.id)
+      const customModelsFor = (providerID: ProviderV2.ID) => {
+        const cfgProvider = cfg.provider?.[providerID]
+        if (providerConfiguredEndpoint(cfgProvider, providerID, envs)) return undefined
+        const ids = Object.entries(cfgProvider?.models ?? {})
+          .filter(([, m]) => typeof m.provider?.api === "string" && m.provider.api !== "")
+          .map(([id]) => id)
+        return ids.length > 0 ? ids : undefined
+      }
       for (const entry of recent) {
         const provider = s.providers[entry.providerID]
         if (!provider || !allowed(provider)) continue
+        const restricted = customModelsFor(provider.id)
+        if (restricted && !restricted.includes(entry.modelID)) continue
         if (!provider.models[entry.modelID]) continue
         return { providerID: entry.providerID, modelID: entry.modelID }
       }
@@ -2136,7 +2213,10 @@ export const layer = Layer.effect(
         return yield* new NoProvidersError({
           message: NO_PROVIDERS_MESSAGE,
         })
-      const [model] = sort(Object.values(provider.models))
+      const restricted = customModelsFor(provider.id)
+      const [model] = sort(
+        Object.values(provider.models).filter((m) => !restricted || restricted.includes(m.id)),
+      )
       if (!model)
         return yield* new NoModelsError({
           providerID: provider.id,
