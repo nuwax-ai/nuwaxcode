@@ -1,5 +1,6 @@
 import { MCP } from "@/mcp"
 import { Effect, Schema } from "effect"
+import { HttpServerRequest } from "effect/unstable/http"
 import { HttpApiBuilder, HttpApiError } from "effect/unstable/httpapi"
 import { InstanceHttpApi } from "../api"
 import { McpServerNotFoundError } from "../errors"
@@ -14,7 +15,15 @@ export const mcpHandlers = HttpApiBuilder.group(InstanceHttpApi, "mcp", (handler
     })
 
     const add = Effect.fn("McpHttpApi.add")(function* (ctx: { payload: typeof AddPayload.Type }) {
-      const result = (yield* mcp.add(ctx.payload.name, ctx.payload.config)).status
+      const req = yield* HttpServerRequest.HttpServerRequest
+      const clientId = req.headers["x-opencode-mcp-client"]
+      const seqRaw = req.headers["x-opencode-mcp-seq"]
+      const seq = seqRaw !== undefined ? Number(seqRaw) : NaN
+      const version =
+        typeof clientId === "string" && clientId !== "" && Number.isSafeInteger(seq) && seq >= 0
+          ? { clientId, seq }
+          : undefined
+      const result = (yield* mcp.add(ctx.payload.name, ctx.payload.config, version)).status
       return yield* Schema.decodeUnknownEffect(StatusMap)(
         "status" in result ? { [ctx.payload.name]: result } : result,
       ).pipe(Effect.mapError(() => new HttpApiError.BadRequest({})))

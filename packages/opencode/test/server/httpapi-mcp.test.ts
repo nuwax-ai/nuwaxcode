@@ -1,4 +1,4 @@
-import { describe, expect } from "bun:test"
+import { describe, expect, spyOn } from "bun:test"
 import { Context, Effect, Layer } from "effect"
 import { HttpApiApp } from "../../src/server/routes/instance/httpapi/server"
 import { McpPaths } from "../../src/server/routes/instance/httpapi/groups/mcp"
@@ -217,6 +217,98 @@ describe("mcp HttpApi", () => {
             message: "MCP server not found: missing",
           })
         }
+      }),
+    { config: { mcp: {} } },
+  )
+
+  it.instance(
+    "ignores out-of-order stale POST /mcp from the same client and preserves newer intranet config on reconnect",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* TestInstance
+        const handler = HttpApiApp.webHandler()
+        const urls: string[] = []
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+              const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+              urls.push(url)
+              return new Response("mock-stop", { status: 500 })
+            }) as typeof fetch),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        )
+
+        // Newer resume arrives first with intranet MCP URL (seq=5)
+        const newer = yield* request(handler, McpPaths.status, tmp.directory, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-opencode-mcp-client": "acp-client-1",
+            "x-opencode-mcp-seq": "5",
+          },
+          body: JSON.stringify({
+            name: "corp-mcp",
+            config: {
+              type: "remote",
+              url: "http://127.0.0.1:18432/mcp",
+              enabled: true,
+              oauth: false,
+            },
+          }),
+        })
+        expect(newer.status).toBe(200)
+        expect(urls.some((u) => u.startsWith("http://127.0.0.1:18432/mcp"))).toBe(true)
+
+        // Intervening update from another client must not erase acp-client-1's high-water mark
+        urls.length = 0
+        const otherClient = yield* request(handler, McpPaths.status, tmp.directory, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-opencode-mcp-client": "acp-client-2",
+            "x-opencode-mcp-seq": "1",
+          },
+          body: JSON.stringify({
+            name: "corp-mcp",
+            config: {
+              type: "remote",
+              url: "http://127.0.0.1:18432/mcp",
+              enabled: true,
+              oauth: false,
+            },
+          }),
+        })
+        expect(otherClient.status).toBe(200)
+
+        // Delayed older load from acp-client-1 arrives later with public MCP URL (seq=2 < 5)
+        urls.length = 0
+        const stale = yield* request(handler, McpPaths.status, tmp.directory, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-opencode-mcp-client": "acp-client-1",
+            "x-opencode-mcp-seq": "2",
+          },
+          body: JSON.stringify({
+            name: "corp-mcp",
+            config: {
+              type: "remote",
+              url: "https://public.mcp.example/mcp",
+              enabled: true,
+              oauth: false,
+            },
+          }),
+        })
+        expect(stale.status).toBe(200)
+        expect(urls.some((u) => u.includes("public.mcp.example"))).toBe(false)
+
+        // Subsequent reconnect by name must still hit intranet URL, not stale public URL
+        urls.length = 0
+        const reconnected = yield* request(handler, "/mcp/corp-mcp/connect", tmp.directory, { method: "POST" })
+        expect(reconnected.status).toBe(200)
+        expect(urls.some((u) => u.includes("public.mcp.example"))).toBe(false)
+        expect(urls.some((u) => u.startsWith("http://127.0.0.1:18432/mcp"))).toBe(true)
       }),
     { config: { mcp: {} } },
   )

@@ -1,5 +1,6 @@
 import path from "node:path"
 import { LayerNode } from "@opencode-ai/core/effect/layer-node"
+import { KeyedMutex } from "@opencode-ai/core/effect/keyed-mutex"
 import { type Tool } from "ai"
 import { ConfigV1 } from "@opencode-ai/core/v1/config/config"
 import { serviceUse } from "@opencode-ai/core/effect/service-use"
@@ -134,13 +135,22 @@ interface State {
   defs: Record<string, MCPToolDef[]>
 }
 
+export type AddVersion = {
+  readonly clientId: string
+  readonly seq: number
+}
+
 export interface Interface {
   readonly status: () => Effect.Effect<Record<string, Status>>
   readonly clients: () => Effect.Effect<Record<string, MCPClient>>
   readonly tools: () => Effect.Effect<Record<string, Tool>>
   readonly prompts: () => Effect.Effect<Record<string, PromptInfo & { client: string }>>
   readonly resources: () => Effect.Effect<Record<string, ResourceInfo & { client: string }>>
-  readonly add: (name: string, mcp: ConfigMCPV1.Info) => Effect.Effect<{ status: Record<string, Status> | Status }>
+  readonly add: (
+    name: string,
+    mcp: ConfigMCPV1.Info,
+    version?: AddVersion,
+  ) => Effect.Effect<{ status: Record<string, Status> | Status }>
   readonly connect: (name: string) => Effect.Effect<void, NotFoundError>
   readonly disconnect: (name: string) => Effect.Effect<void, NotFoundError>
   readonly getPrompt: (
@@ -173,6 +183,8 @@ export const layer = Layer.effect(
     const spawner = yield* ChildProcessSpawner.ChildProcessSpawner
     const auth = yield* McpAuth.Service
     const events = yield* EventV2Bridge.Service
+    const mcpLocks = KeyedMutex.makeUnsafe<string>()
+    const addVersions = new Map<string, Map<string, number>>()
 
     type Transport = StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport
 
@@ -558,24 +570,61 @@ export const layer = Layer.effect(
       return yield* storeClient(s, name, result.mcpClient, result.defs!, mcp.timeout)
     })
 
-    const add = Effect.fn("MCP.add")(function* (name: string, mcp: ConfigMCPV1.Info) {
-      const s = yield* InstanceState.get(state)
-      s.config[name] = mcp
-      yield* createAndStore(name, mcp)
-      return { status: s.status }
+    const add = Effect.fn("MCP.add")(function* (name: string, mcp: ConfigMCPV1.Info, version?: AddVersion) {
+      const directory = yield* InstanceState.directory
+      const key = `${directory}\u0000${name}`
+      if (version) {
+        let clientVersions = addVersions.get(key)
+        const currentSeq = clientVersions?.get(version.clientId)
+        if (currentSeq !== undefined && version.seq < currentSeq) {
+          const s = yield* InstanceState.get(state)
+          return { status: s.status }
+        }
+        if (!clientVersions) {
+          clientVersions = new Map()
+          addVersions.set(key, clientVersions)
+        }
+        clientVersions.set(version.clientId, version.seq)
+      }
+      return yield* mcpLocks.withLock(key)(
+        Effect.gen(function* () {
+          const s = yield* InstanceState.get(state)
+          if (version) {
+            const latestSeq = addVersions.get(key)?.get(version.clientId)
+            if (latestSeq !== undefined && version.seq < latestSeq) {
+              return { status: s.status }
+            }
+          }
+          s.config[name] = mcp
+          yield* createAndStore(name, mcp)
+          return { status: s.status }
+        }),
+      )
     })
 
     const connect = Effect.fn("MCP.connect")(function* (name: string) {
-      const mcp = yield* requireMcpConfig(name)
-      yield* createAndStore(name, { ...mcp, enabled: true })
+      const directory = yield* InstanceState.directory
+      const key = `${directory}\u0000${name}`
+      yield* mcpLocks.withLock(key)(
+        Effect.gen(function* () {
+          const mcp = yield* requireMcpConfig(name)
+          yield* createAndStore(name, { ...mcp, enabled: true })
+        }),
+      )
     })
 
     const disconnect = Effect.fn("MCP.disconnect")(function* (name: string) {
-      yield* requireMcpConfig(name)
-      const s = yield* InstanceState.get(state)
-      yield* closeClient(s, name)
-      delete s.clients[name]
-      s.status[name] = { status: "disabled" }
+      const directory = yield* InstanceState.directory
+      const key = `${directory}\u0000${name}`
+      yield* mcpLocks.withLock(key)(
+        Effect.gen(function* () {
+          yield* requireMcpConfig(name)
+          const s = yield* InstanceState.get(state)
+          yield* closeClient(s, name)
+          delete s.clients[name]
+          s.status[name] = { status: "disabled" }
+        }),
+      )
     })
 
     function requestTimeout(s: State, name: string, configured: McpEntry | undefined, fallback?: number) {

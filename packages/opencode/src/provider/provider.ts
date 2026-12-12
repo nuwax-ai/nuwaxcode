@@ -1253,7 +1253,11 @@ interface State {
   modelLoaders: Record<string, CustomModelLoader>
   varsLoaders: Record<string, CustomVarsLoader>
   oauthPluginPatches: Record<string, OAuthPluginPatch>
-  gitlabExplicitAiGatewayUrl: boolean
+  gitlabExplicitAiGatewayProviders: Set<string>
+}
+
+function isGitLabProvider(providerID: string | undefined, npm?: string): boolean {
+  return providerID === "gitlab" || npm === "gitlab-ai-provider"
 }
 
 function officialOAuthOrigin(providerID: string, stored?: Auth.Info, fallbackApi?: string): string | undefined {
@@ -1341,7 +1345,7 @@ function providerConfiguredEndpoint(
     typeof cfgProvider?.options?.baseURL === "string" && cfgProvider.options.baseURL !== ""
       ? cfgProvider.options.baseURL
       : undefined
-  if (providerID === "gitlab" && instanceUrl) return instanceUrl
+  if (isGitLabProvider(providerID, cfgProvider?.npm ?? fallbackNpm) && instanceUrl) return instanceUrl
   if (baseURL) return baseURL
   if (instanceUrl) return instanceUrl
   if (typeof cfgProvider?.api === "string" && cfgProvider.api !== "") return cfgProvider.api
@@ -1406,11 +1410,15 @@ export function modelEndpointOrigin(
       ? provider.options.instanceUrl
       : undefined
   const expand = (value?: string) => value?.replace(/\$\{([^}]+)\}/g, (item, key) => envs[String(key)] ?? item)
-  if (ref.providerID === "gitlab") {
+  if (isGitLabProvider(ref.providerID, model.api.npm)) {
     const inst =
       expand(model.api.url || instanceUrl || baseURL || envBaseURL("gitlab", envs)) || officialOAuthOrigin("gitlab")
     const instOrigin = endpointOrigin(inst)
-    const gw = expand(aiGatewayUrl || (instOrigin && instOrigin !== "https://gitlab.com" ? inst : undefined))
+    const gw = expand(
+      aiGatewayUrl ||
+        envs["GITLAB_AI_GATEWAY_URL"] ||
+        (instOrigin && instOrigin !== "https://gitlab.com" ? inst : undefined),
+    )
     return combineEndpointOrigins(inst, gw)
   }
   const url =
@@ -1468,7 +1476,7 @@ function resolveGitLabEndpoints(
   const optAiGateway =
     typeof options["aiGatewayUrl"] === "string" && options["aiGatewayUrl"] !== ""
       ? options["aiGatewayUrl"]
-      : undefined
+      : envs["GITLAB_AI_GATEWAY_URL"] || undefined
   const optInstance =
     typeof options["instanceUrl"] === "string" && options["instanceUrl"] !== "" ? options["instanceUrl"] : undefined
   const modelUrl = model?.api.url
@@ -1494,7 +1502,7 @@ function resolveModelEndpoint(
   envs: Record<string, string | undefined>,
   explicitAiGateway = false,
 ): string | undefined {
-  if (model.providerID === "gitlab") {
+  if (isGitLabProvider(model.providerID, model.api.npm)) {
     const ep = resolveGitLabEndpoints(model, options, varsLoaders, envs, explicitAiGateway)
     return ep.instanceUrl || ep.aiGatewayUrl
   }
@@ -1798,10 +1806,10 @@ export const layer = Layer.effect(
         // extend database from config
         for (const [providerID, provider] of configProviders) {
           const existing = database[providerID]
-          // For GitLab, options.instanceUrl / options.baseURL take precedence over provider.gitlab.api;
-          // do not copy a lower-priority provider.api onto catalog models as if it were a per-model override.
+          // For GitLab (and gitlab-ai-provider aliases), options.instanceUrl / options.baseURL take precedence
+          // over provider.api; do not copy lower-priority provider.api onto catalog models as a per-model override.
           const providerApi =
-            providerID === "gitlab" &&
+            isGitLabProvider(providerID, provider.npm ?? modelsDev[providerID]?.npm) &&
             ((typeof provider.options?.instanceUrl === "string" && provider.options.instanceUrl !== "") ||
               (typeof provider.options?.baseURL === "string" && provider.options.baseURL !== ""))
               ? undefined
@@ -1911,8 +1919,8 @@ export const layer = Layer.effect(
             (typeof cfgProvider?.options?.baseURL === "string" && cfgProvider.options.baseURL !== "") ||
             (typeof cfgProvider?.api === "string" && cfgProvider.api !== "")
           const clearAllForGitlab =
-            providerID === "gitlab" &&
-            Boolean(providerConfiguredEndpoint(cfgProvider, "gitlab", envs, modelsDev["gitlab"]?.npm))
+            isGitLabProvider(providerID, cfgProvider?.npm ?? modelsDev[providerID]?.npm) &&
+            Boolean(providerConfiguredEndpoint(cfgProvider, providerID, envs, modelsDev[providerID]?.npm))
           entry.models = mapValues(entry.models, (m, modelID) => {
             if (!m.api.url) return m
             const explicitModelApi = cfgProvider?.models?.[modelID]?.provider?.api
@@ -2107,11 +2115,17 @@ export const layer = Layer.effect(
           }
         }
 
-        const gitlabCfg = cfg.provider?.["gitlab"]
-        const gitlabExplicitAiGatewayUrl = Boolean(
-          (typeof gitlabCfg?.options?.aiGatewayUrl === "string" && gitlabCfg.options.aiGatewayUrl !== "") ||
-            envs["GITLAB_AI_GATEWAY_URL"],
-        )
+        const gitlabExplicitAiGatewayProviders = new Set<string>()
+        const envHasGitlabAiGateway = Boolean(envs["GITLAB_AI_GATEWAY_URL"])
+        for (const id of Object.keys(providers)) {
+          const cfgProvider = cfg.provider?.[id]
+          if (
+            envHasGitlabAiGateway ||
+            (typeof cfgProvider?.options?.aiGatewayUrl === "string" && cfgProvider.options.aiGatewayUrl !== "")
+          ) {
+            gitlabExplicitAiGatewayProviders.add(id)
+          }
+        }
 
         return {
           models: languages,
@@ -2121,7 +2135,7 @@ export const layer = Layer.effect(
           modelLoaders,
           varsLoaders,
           oauthPluginPatches,
-          gitlabExplicitAiGatewayUrl,
+          gitlabExplicitAiGatewayProviders,
         }
       }),
     )
@@ -2153,15 +2167,32 @@ export const layer = Layer.effect(
           options["includeUsage"] = true
         }
 
-        if (model.providerID === "gitlab" && model.api.url) {
-          const modelUrl = expandEndpointTemplate(model.api.url, model, options, s.varsLoaders, envs)
-          options["instanceUrl"] = modelUrl
-          if (!s.gitlabExplicitAiGatewayUrl) {
-            if (endpointOrigin(modelUrl) !== "https://gitlab.com") {
-              options["aiGatewayUrl"] = modelUrl
+        const isGitLab = isGitLabProvider(model.providerID, model.api.npm)
+        const explicitGitLabAiGateway = s.gitlabExplicitAiGatewayProviders.has(model.providerID)
+        if (isGitLab) {
+          const modelUrl = model.api.url
+            ? expandEndpointTemplate(model.api.url, model, options, s.varsLoaders, envs)
+            : undefined
+          const effectiveInstanceUrl =
+            modelUrl ||
+            (typeof options["instanceUrl"] === "string" && options["instanceUrl"] !== ""
+              ? options["instanceUrl"]
+              : undefined) ||
+            (typeof options["baseURL"] === "string" && options["baseURL"] !== "" ? options["baseURL"] : undefined) ||
+            envBaseURL("gitlab", envs) ||
+            "https://gitlab.com"
+          options["instanceUrl"] = effectiveInstanceUrl
+          if (!explicitGitLabAiGateway) {
+            if (endpointOrigin(effectiveInstanceUrl) !== "https://gitlab.com") {
+              options["aiGatewayUrl"] = effectiveInstanceUrl
             } else {
               delete options["aiGatewayUrl"]
             }
+          } else if (
+            !(typeof options["aiGatewayUrl"] === "string" && options["aiGatewayUrl"] !== "") &&
+            envs["GITLAB_AI_GATEWAY_URL"]
+          ) {
+            options["aiGatewayUrl"] = envs["GITLAB_AI_GATEWAY_URL"]
           }
         }
 
@@ -2175,21 +2206,20 @@ export const layer = Layer.effect(
           options,
           s.varsLoaders,
           envs,
-          s.gitlabExplicitAiGatewayUrl,
+          explicitGitLabAiGateway,
         )
-        const hasCustomEndpoint =
-          model.providerID === "gitlab"
-            ? isCustomEndpoint(
-                "gitlab",
-                typeof options["instanceUrl"] === "string" ? options["instanceUrl"] : undefined,
-                oauthPatch?.auth,
-              ) ||
-              isCustomEndpoint(
-                "gitlab",
-                typeof options["aiGatewayUrl"] === "string" ? options["aiGatewayUrl"] : undefined,
-                oauthPatch?.auth,
-              )
-            : isCustomEndpoint(model.providerID, effectiveEndpoint, oauthPatch?.auth)
+        const hasCustomEndpoint = isGitLab
+          ? isCustomEndpoint(
+              "gitlab",
+              typeof options["instanceUrl"] === "string" ? options["instanceUrl"] : undefined,
+              oauthPatch?.auth,
+            ) ||
+            isCustomEndpoint(
+              "gitlab",
+              typeof options["aiGatewayUrl"] === "string" ? options["aiGatewayUrl"] : undefined,
+              oauthPatch?.auth,
+            )
+          : isCustomEndpoint(model.providerID, effectiveEndpoint, oauthPatch?.auth)
         const hasExplicitApiKey =
           oauthPatch !== undefined &&
           typeof options["apiKey"] === "string" &&
@@ -2387,13 +2417,14 @@ export const layer = Layer.effect(
         .filter(([, model]) => typeof model.provider?.api === "string" && model.provider.api !== "")
         .map(([id]) => id)
 
+      const explicitGitLabAiGateway = s.gitlabExplicitAiGatewayProviders.has(providerID)
       const modelOrigin = (m: Model) => {
-        if (providerID === "gitlab") {
-          const ep = resolveGitLabEndpoints(m, provider.options, s.varsLoaders, envs, s.gitlabExplicitAiGatewayUrl)
+        if (isGitLabProvider(providerID, m.api.npm)) {
+          const ep = resolveGitLabEndpoints(m, provider.options, s.varsLoaders, envs, explicitGitLabAiGateway)
           return combineEndpointOrigins(ep.instanceUrl || officialOAuthOrigin("gitlab"), ep.aiGatewayUrl)
         }
         return endpointOrigin(
-          resolveModelEndpoint(m, provider.options, s.varsLoaders, envs, s.gitlabExplicitAiGatewayUrl) ||
+          resolveModelEndpoint(m, provider.options, s.varsLoaders, envs, explicitGitLabAiGateway) ||
             officialOAuthOrigin(providerID),
         )
       }
@@ -2408,10 +2439,9 @@ export const layer = Layer.effect(
         typeof provider.options["aiGatewayUrl"] === "string" && provider.options["aiGatewayUrl"] !== ""
           ? provider.options["aiGatewayUrl"]
           : undefined
-      const defaultOrigin =
-        providerID === "gitlab"
-          ? combineEndpointOrigins(providerEndpoint || officialOAuthOrigin("gitlab"), providerGateway)
-          : endpointOrigin(providerGateway || providerEndpoint || officialOAuthOrigin(providerID))
+      const defaultOrigin = isGitLabProvider(providerID, activeModel?.api.npm ?? cfgProvider?.npm)
+        ? combineEndpointOrigins(providerEndpoint || officialOAuthOrigin("gitlab"), providerGateway)
+        : endpointOrigin(providerGateway || providerEndpoint || officialOAuthOrigin(providerID))
       const skipExperimental =
         restrictToCustomEndpoints || (restrictByActiveOrigin && activeOrigin !== defaultOrigin)
 

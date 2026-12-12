@@ -1006,6 +1006,67 @@ itCatalogWithPublicApis.instance(
 )
 
 it.instance(
+  "gitlab SDK alias gitlab-team with GITLAB_INSTANCE_URL derives intranet aiGatewayUrl instead of cloud.gitlab.com",
+  Effect.gen(function* () {
+    yield* set("GITLAB_INSTANCE_URL", "http://127.0.0.1:18432")
+    yield* remove("GITLAB_AI_GATEWAY_URL")
+
+    const urls: string[] = []
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+          urls.push(url)
+          if (url.includes("/direct_access")) {
+            return new Response(JSON.stringify({ token: "direct-access-token", headers: {} }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            })
+          }
+          return new Response(JSON.stringify({ error: { message: "stop" } }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          })
+        }) as typeof fetch),
+      ),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+
+    const svc = yield* Provider.Service
+    const providers = yield* svc.list()
+    const model = yield* svc.getModel(ProviderV2.ID.make("gitlab-team"), ModelV2.ID.make("duo-chat-haiku-4-5"))
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(urls.length).toBeGreaterThanOrEqual(2)
+    expect(urls.some((u) => u.includes("cloud.gitlab.com") || u.includes("gitlab.com"))).toBe(false)
+    expect(urls.every((u) => u.startsWith("http://127.0.0.1:18432/"))).toBe(true)
+    expect(
+      Provider.modelEndpointOrigin(providers, { providerID: "gitlab-team", modelID: "duo-chat-haiku-4-5" }),
+    ).toBe("http://127.0.0.1:18432")
+  }),
+  {
+    config: {
+      model: "gitlab-team/duo-chat-haiku-4-5",
+      provider: {
+        "gitlab-team": {
+          name: "GitLab Team",
+          npm: "gitlab-ai-provider",
+          options: {
+            apiKey: "intranet-gitlab-key",
+          },
+          models: {
+            "duo-chat-haiku-4-5": {
+              name: "Duo Chat Haiku 4.5",
+            },
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
   "gitlab intranet instanceUrl is not overridden by stale provider.gitlab.api=https://gitlab.com",
   Effect.gen(function* () {
     const urls: string[] = []

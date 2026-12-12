@@ -2881,7 +2881,7 @@ describe("ACP service sessions", () => {
     let currentSnap = makeSnap(false)
     let holdMessages = false
     let releaseMessages: (() => void) | undefined
-    const mcpAdds: Array<{ name: string; config: unknown }> = []
+    const mcpAdds: Array<{ name: string; config: unknown; headers?: Record<string, string> }> = []
 
     const service = ACPService.make({
       directory: {
@@ -2927,8 +2927,8 @@ describe("ACP service sessions", () => {
             }),
         },
         mcp: {
-          add: (input: { name: string; config: unknown }) => {
-            mcpAdds.push({ name: input.name, config: input.config })
+          add: (input: { name: string; config: unknown }, opts?: { headers?: Record<string, string> }) => {
+            mcpAdds.push({ name: input.name, config: input.config, headers: opts?.headers })
             return Promise.resolve({ data: {} })
           },
         },
@@ -2970,6 +2970,8 @@ describe("ACP service sessions", () => {
     expect(select(resumed, "model")?.currentValue).toBe("openai/gpt-5.5")
     expect(mcpAdds).toHaveLength(1)
     expect(JSON.stringify(mcpAdds[0])).toContain("127.0.0.1:18432")
+    expect(mcpAdds[0]?.headers?.["x-opencode-mcp-client"]).toBeTruthy()
+    expect(Number(mcpAdds[0]?.headers?.["x-opencode-mcp-seq"])).toBeGreaterThan(0)
 
     // Release delayed loadSession: must NOT register stale public MCP server
     releaseMessages!()
@@ -3078,7 +3080,12 @@ describe("ACP service sessions", () => {
 
     await Effect.runPromise(service.closeSession({ sessionId: "ses_close_race" }))
 
-    // Releasing stalled resumeSession must fail (SessionNotFoundError) and must NOT resurrect or register MCP
+    // Issue 1005 unrelated closeSession calls (including non-existent IDs) while resume is still stalled
+    for (let i = 0; i < 1005; i++) {
+      await Effect.runPromise(service.closeSession({ sessionId: `ses_unrelated_${i}` }))
+    }
+
+    // Releasing stalled resumeSession must STILL fail (SessionNotFoundError) and must NOT resurrect or register MCP
     releaseMessages!()
     releaseMessages = undefined
     await expect(stalledResume).rejects.toThrow()
