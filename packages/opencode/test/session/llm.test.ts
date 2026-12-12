@@ -1304,6 +1304,96 @@ describe("session.llm.stream", () => {
   )
 
   it.instance(
+    "streams custom opencode-* provider through native runtime using OPENAI_BASE_URL",
+    () =>
+      Effect.gen(function* () {
+        const prevBase = process.env.OPENAI_BASE_URL
+        process.env.OPENAI_BASE_URL = `${state.server!.url.origin}/v1`
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            if (prevBase === undefined) delete process.env.OPENAI_BASE_URL
+            else process.env.OPENAI_BASE_URL = prevBase
+          }),
+        )
+
+        const model = loadFixture("openai", "gpt-5.2").model
+        const chunks = [
+          { type: "response.created", response: { id: "resp-native-team" } },
+          {
+            type: "response.output_item.added",
+            item: { type: "message", id: "item-native-team", status: "in_progress" },
+          },
+          { type: "response.output_text.delta", item_id: "item-native-team", delta: "Hello team native" },
+          {
+            type: "response.completed",
+            response: {
+              incomplete_details: null,
+              usage: {
+                input_tokens: 1,
+                input_tokens_details: null,
+                output_tokens: 1,
+                output_tokens_details: null,
+              },
+            },
+          },
+        ]
+        const request = waitRequest("/responses", createEventResponse(chunks, true))
+
+        const teamID = ProviderV2.ID.make("opencode-team")
+        const resolved = yield* Provider.use.getModel(teamID, ModelV2.ID.make(model.id))
+        const sessionID = SessionID.make("session-test-native-team-env-base")
+        const agent = {
+          name: "test",
+          mode: "primary",
+          options: {},
+          permission: [{ permission: "*", pattern: "*", action: "allow" }],
+        } satisfies Agent.Info
+
+        yield* drainWith(llmLayerWithExecutor(RequestExecutor.defaultLayer, { experimentalNativeLlm: true }), {
+          user: {
+            id: MessageID.make("msg_user-native-team-env"),
+            sessionID,
+            role: "user",
+            time: { created: Date.now() },
+            agent: agent.name,
+            model: { providerID: teamID, modelID: resolved.id },
+          } satisfies SessionV1.User,
+          sessionID,
+          model: resolved,
+          agent,
+          system: ["You are a helpful assistant."],
+          messages: [{ role: "user", content: "Hello" }],
+          tools: {},
+        })
+
+        const capture = yield* Effect.promise(() => request)
+        expect(capture.url.pathname.endsWith("/responses")).toBe(true)
+        expect(capture.headers.get("Authorization")).toBe("Bearer intranet-team-key")
+        expect(capture.body.model).toBe(model.id)
+      }),
+    {
+      config: () => {
+        const { experimental: _experimental, ...configModel } = loadFixture("openai", "gpt-5.2").model
+        return {
+          enabled_providers: ["opencode-team"],
+          provider: {
+            "opencode-team": {
+              name: "OpenCode Team",
+              npm: "@ai-sdk/openai",
+              models: {
+                [configModel.id]: JSON.parse(JSON.stringify(configModel)) as ConfigModel,
+              },
+              options: {
+                apiKey: "intranet-team-key",
+              },
+            },
+          },
+        }
+      },
+    },
+  )
+
+  it.instance(
     "uses injected native request executor for tool calls",
     () =>
       Effect.gen(function* () {

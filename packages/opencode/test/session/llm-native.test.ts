@@ -814,4 +814,67 @@ describe("session.llm-native.request", () => {
       reason: "OAuth auth requires a provider fetch override",
     })
   })
+
+  test("resolves OPENAI_BASE_URL and ANTHROPIC_BASE_URL for custom opencode-* providers by SDK npm package", () => {
+    const teamID = ProviderV2.ID.make("opencode-team")
+    const openaiTeamStatus = LLMNativeRuntime.status({
+      model: {
+        ...baseModel,
+        providerID: teamID,
+        api: { ...baseModel.api, npm: "@ai-sdk/openai", url: "" },
+      },
+      provider: {
+        ...providerInfo,
+        id: teamID,
+        options: { apiKey: "intranet-team-openai-key" },
+      },
+      auth: undefined,
+      env: { OPENAI_BASE_URL: "http://127.0.0.1:18432/v1" },
+    })
+    expect(openaiTeamStatus).toMatchObject({
+      type: "supported",
+      apiKey: "intranet-team-openai-key",
+      baseURL: "http://127.0.0.1:18432/v1",
+    })
+
+    const anthropicTeamStatus = LLMNativeRuntime.status({
+      model: {
+        ...baseModel,
+        providerID: teamID,
+        api: { ...baseModel.api, npm: "@ai-sdk/anthropic", url: "" },
+      },
+      provider: {
+        ...providerInfo,
+        id: teamID,
+        options: { apiKey: "intranet-team-anthropic-key" },
+      },
+      auth: undefined,
+      env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:18433/v1" },
+    })
+    expect(anthropicTeamStatus).toMatchObject({
+      type: "supported",
+      apiKey: "intranet-team-anthropic-key",
+      baseURL: "http://127.0.0.1:18433/v1",
+    })
+
+    // Official opencode catalog model with explicit api.url keeps its own endpoint over OPENAI_BASE_URL
+    const zenStatus = LLMNativeRuntime.status({
+      model: {
+        ...baseModel,
+        providerID: ProviderV2.ID.make("opencode"),
+        api: { ...baseModel.api, npm: "@ai-sdk/openai", url: "https://opencode.ai/zen/v1" },
+      },
+      provider: {
+        ...providerInfo,
+        id: ProviderV2.ID.make("opencode"),
+        options: { apiKey: "zen-key" },
+      },
+      auth: undefined,
+      env: { OPENAI_BASE_URL: "http://127.0.0.1:18432/v1" },
+    })
+    expect(zenStatus).toMatchObject({
+      type: "supported",
+      baseURL: "https://opencode.ai/zen/v1",
+    })
+  })
 })

@@ -50,7 +50,7 @@ function resolveBaseURL(input: Pick<StreamInput, "model" | "provider" | "env">):
     typeof input.provider.options.baseURL === "string" && input.provider.options.baseURL !== ""
       ? input.provider.options.baseURL
       : undefined
-  const raw = optionBaseURL || input.model.api.url || Provider.envBaseURL(input.model.providerID, envs)
+  const raw = optionBaseURL || input.model.api.url || Provider.envBaseURL(input.model.providerID, envs, input.model.api.npm)
   if (!raw) return undefined
   return raw.replace(/\$\{([^}]+)\}/g, (item, key) => envs[String(key)] ?? item)
 }

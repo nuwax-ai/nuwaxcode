@@ -287,9 +287,50 @@ export function make(input: {
     return response
   })
 
+  const restoreSessionState = Effect.fn("ACP.restoreSessionState")(function* (params: {
+    sessionId: string
+    cwd: string
+    mcpServers: readonly McpServer[]
+    restored: ReturnType<typeof restoreFromMessages>
+    initialSeq: number
+    latestLoaded: { snapshot: Directory.Snapshot; seq: number }
+  }) {
+    return yield* sessionLocks.withLock(params.sessionId)(
+      Effect.gen(function* () {
+        const previous = sessionSnapshots.get(params.sessionId)
+        const existing = yield* session.tryGet(params.sessionId)
+        // A late load/resume that started before a newer update/reconciliation must never
+        // overwrite the already-converged session back to an older historical model.
+        if (existing && previous && params.initialSeq < previous.seq) {
+          return yield* reconcileSessionSnapshotLocked(params.sessionId, params.latestLoaded)
+        }
+        const activeLoaded =
+          previous && params.latestLoaded.seq < previous.seq && previous.snapshot !== params.latestLoaded.snapshot
+            ? previous
+            : params.latestLoaded
+        const activeSnapshot = activeLoaded.snapshot
+        // 切模型重建进程后 session 旧模型引用可能已不在新进程注册表中——回退当前默认
+        const { model, fellBack } = resolveRestoredModel(params.restored.model, activeSnapshot)
+        const state = yield* session.load({
+          id: params.sessionId,
+          cwd: params.cwd,
+          mcpServers: params.mcpServers,
+          model,
+          variant: fellBack
+            ? selectVariant(activeSnapshot, model)
+            : (params.restored.variant ?? selectVariant(activeSnapshot, model)),
+          modeId:
+            params.restored.modeId ??
+            (activeSnapshot.availableModes.length > 0 ? activeSnapshot.defaultModeID : undefined),
+        })
+        recordSessionSnapshot(state.id, activeLoaded)
+        return { state, snapshot: activeSnapshot }
+      }),
+    )
+  })
+
   const loadSession = Effect.fn("ACP.loadSession")(function* (params: LoadSessionRequest) {
-    const loaded = yield* loadRefreshedDirectorySnapshot(params.cwd)
-    const snapshot = loaded.snapshot
+    const initialLoaded = yield* loadRefreshedDirectorySnapshot(params.cwd)
     yield* request(
       () => input.sdk.session.get({ directory: params.cwd, sessionID: params.sessionId }, { throwOnError: true }),
       "session",
@@ -299,22 +340,15 @@ export function make(input: {
       "session",
     )
     const restored = restoreFromMessages(messages.map((item) => item.info))
-    // 切模型重建进程后 session 旧模型引用可能已不在新进程注册表中——回退当前默认
-    const { model, fellBack } = resolveRestoredModel(restored.model, snapshot)
-    const state = yield* sessionLocks.withLock(params.sessionId)(
-      Effect.gen(function* () {
-        const next = yield* session.load({
-          id: params.sessionId,
-          cwd: params.cwd,
-          mcpServers: params.mcpServers,
-          model,
-          variant: fellBack ? selectVariant(snapshot, model) : (restored.variant ?? selectVariant(snapshot, model)),
-          modeId: restored.modeId ?? (snapshot.availableModes.length > 0 ? snapshot.defaultModeID : undefined),
-        })
-        recordSessionSnapshot(next.id, loaded)
-        return next
-      }),
-    )
+    const latestLoaded = yield* loadDirectorySnapshot(params.cwd)
+    const { state, snapshot } = yield* restoreSessionState({
+      sessionId: params.sessionId,
+      cwd: params.cwd,
+      mcpServers: params.mcpServers,
+      restored,
+      initialSeq: initialLoaded.seq,
+      latestLoaded,
+    })
 
     yield* registerMcpServers(input.sdk, registeredMcp, params.cwd, state.id, params.mcpServers)
     yield* sendAvailableCommands(input.connection, state.id, snapshot)
@@ -322,7 +356,7 @@ export function make(input: {
 
     return {
       configOptions: configOptions(snapshot, {
-        model: state.model ?? model,
+        model: state.model ?? selectDefaultModel(snapshot),
         variant: state.variant,
         modeId: state.modeId,
       }),
@@ -376,8 +410,7 @@ export function make(input: {
   })
 
   const resumeSession = Effect.fn("ACP.resumeSession")(function* (params: ResumeSessionRequest) {
-    const loaded = yield* loadRefreshedDirectorySnapshot(params.cwd)
-    const snapshot = loaded.snapshot
+    const initialLoaded = yield* loadRefreshedDirectorySnapshot(params.cwd)
     yield* request(
       () => input.sdk.session.get({ directory: params.cwd, sessionID: params.sessionId }, { throwOnError: true }),
       "session",
@@ -391,22 +424,15 @@ export function make(input: {
       "session",
     )
     const restored = restoreFromMessages(messages.map((item) => item.info))
-    // 切模型重建进程后 session 旧模型引用可能已不在新进程注册表中——回退当前默认
-    const { model, fellBack } = resolveRestoredModel(restored.model, snapshot)
-    const state = yield* sessionLocks.withLock(params.sessionId)(
-      Effect.gen(function* () {
-        const next = yield* session.load({
-          id: params.sessionId,
-          cwd: params.cwd,
-          mcpServers: params.mcpServers ?? [],
-          model,
-          variant: fellBack ? selectVariant(snapshot, model) : (restored.variant ?? selectVariant(snapshot, model)),
-          modeId: restored.modeId ?? (snapshot.availableModes.length > 0 ? snapshot.defaultModeID : undefined),
-        })
-        recordSessionSnapshot(next.id, loaded)
-        return next
-      }),
-    )
+    const latestLoaded = yield* loadDirectorySnapshot(params.cwd)
+    const { state, snapshot } = yield* restoreSessionState({
+      sessionId: params.sessionId,
+      cwd: params.cwd,
+      mcpServers: params.mcpServers ?? [],
+      restored,
+      initialSeq: initialLoaded.seq,
+      latestLoaded,
+    })
 
     yield* registerMcpServers(input.sdk, registeredMcp, params.cwd, state.id, params.mcpServers ?? [])
     yield* sendAvailableCommands(input.connection, state.id, snapshot)
@@ -414,7 +440,7 @@ export function make(input: {
 
     return {
       configOptions: configOptions(snapshot, {
-        model: state.model ?? model,
+        model: state.model ?? selectDefaultModel(snapshot),
         variant: state.variant,
         modeId: state.modeId,
       }),
@@ -453,8 +479,7 @@ export function make(input: {
   })
 
   const forkSession = Effect.fn("ACP.forkSession")(function* (params: ForkSessionRequest) {
-    const loaded = yield* loadRefreshedDirectorySnapshot(params.cwd)
-    const snapshot = loaded.snapshot
+    const initialLoaded = yield* loadRefreshedDirectorySnapshot(params.cwd)
     const forked = yield* request(
       () =>
         input.sdk.session.fork(
@@ -472,17 +497,15 @@ export function make(input: {
       "session",
     )
     const restored = restoreFromMessages(messages.map((item) => item.info))
-    // 切模型重建进程后 session 旧模型引用可能已不在新进程注册表中——回退当前默认
-    const { model, fellBack } = resolveRestoredModel(restored.model, snapshot)
-    const state = yield* session.load({
-      id: forked.id,
+    const latestLoaded = yield* loadDirectorySnapshot(params.cwd)
+    const { state, snapshot } = yield* restoreSessionState({
+      sessionId: forked.id,
       cwd: params.cwd,
       mcpServers: params.mcpServers ?? [],
-      model,
-      variant: fellBack ? selectVariant(snapshot, model) : (restored.variant ?? selectVariant(snapshot, model)),
-      modeId: restored.modeId ?? (snapshot.availableModes.length > 0 ? snapshot.defaultModeID : undefined),
+      restored,
+      initialSeq: initialLoaded.seq,
+      latestLoaded,
     })
-    recordSessionSnapshot(state.id, loaded)
 
     yield* registerMcpServers(input.sdk, registeredMcp, params.cwd, state.id, params.mcpServers ?? [])
     yield* sendAvailableCommands(input.connection, state.id, snapshot)
@@ -491,7 +514,7 @@ export function make(input: {
     return {
       sessionId: state.id,
       configOptions: configOptions(snapshot, {
-        model: state.model ?? model,
+        model: state.model ?? selectDefaultModel(snapshot),
         variant: state.variant,
         modeId: state.modeId,
       }),
@@ -927,7 +950,12 @@ async function loadDirectorySnapshot(sdk: OpencodeClient, directory: string) {
     const customEndpointModels = Directory.customEndpointModelsFromConfig(
       configResponse?.data?.provider as Record<
         string,
-        { api?: string; options?: Record<string, unknown>; models?: Record<string, { provider?: { api?: string } }> }
+        {
+          api?: string
+          npm?: string
+          options?: Record<string, unknown>
+          models?: Record<string, { provider?: { api?: string; npm?: string } }>
+        }
       >,
     )
     const defaultModelStarted = performance.now()

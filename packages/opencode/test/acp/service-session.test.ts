@@ -2657,6 +2657,180 @@ describe("ACP service sessions", () => {
     await stalePromptPromise
     expect(prompts[1]?.model).toEqual({ providerID: "openai", modelID: "gpt-5.5" })
   })
+
+  it("late loadSession and resumeSession do not overwrite session already reconciled to a newer snapshot", async () => {
+    const openaiID = ProviderV2.ID.openai
+    const oldModelID = ModelV2.ID.make("gpt-5.4")
+    const newModelID = ModelV2.ID.make("gpt-5.5")
+    const buildSnapshot = (reloaded: boolean) => ({
+      directory: "/workspace-late-restore",
+      providers: {
+        [openaiID]: {
+          ...provider,
+          id: openaiID,
+          name: "OpenAI",
+          options: {},
+          models: {
+            "gpt-5.4": {
+              ...provider.models[modelID]!,
+              id: oldModelID,
+              providerID: openaiID,
+              api: { id: oldModelID, url: "https://api.openai.com/v1", npm: "@ai-sdk/openai" },
+            },
+            "gpt-5.5": {
+              ...provider.models[modelID]!,
+              id: newModelID,
+              providerID: openaiID,
+              api: {
+                id: newModelID,
+                url: reloaded ? "http://127.0.0.1:18432/v1" : "https://api.openai.com/v1",
+                npm: "@ai-sdk/openai",
+              },
+            },
+          },
+        },
+      } as Record<ProviderV2.ID, Provider.Info>,
+      modelOptions: [
+        { providerID: openaiID, providerName: "OpenAI", modelID: oldModelID, modelName: "GPT 5.4" },
+        { providerID: openaiID, providerName: "OpenAI", modelID: newModelID, modelName: "GPT 5.5" },
+      ],
+      variantsByModel: {},
+      availableModes: [
+        { id: "build", name: "Build" },
+        { id: "plan", name: "Plan" },
+      ],
+      defaultModeID: "build",
+      availableCommands: [],
+      defaultModel: { providerID: openaiID, modelID: reloaded ? newModelID : oldModelID },
+      configuredModel: { providerID: openaiID, modelID: reloaded ? newModelID : oldModelID },
+      configuredProviders: [openaiID],
+      ...(reloaded ? { customEndpointModels: { openai: ["gpt-5.5"] } } : {}),
+    })
+
+    const snapOld = buildSnapshot(false)
+    const snapNew = buildSnapshot(true)
+
+    let currentSnap = snapOld
+    let holdMessages = false
+    let releaseMessages: (() => void) | undefined
+    let nextId = 0
+    const prompts: Array<{ model?: { providerID: string; modelID: string } }> = []
+
+    const historicalMessages = (sessionID: string) => [
+      {
+        info: {
+          id: "msg_old_1",
+          sessionID,
+          role: "user" as const,
+          time: { created: 1 },
+          agent: "build",
+          model: { providerID: "openai", modelID: "gpt-5.4" },
+        },
+        parts: [],
+      },
+    ]
+
+    const service = ACPService.make({
+      directory: {
+        get: () => Effect.succeed(currentSnap),
+        refresh: () => Effect.succeed(currentSnap),
+        variants: () => undefined,
+      },
+      sdk: {
+        session: {
+          create: () => Promise.resolve({ data: { id: `ses_late_${++nextId}` } }),
+          get: ({ sessionID }: { sessionID: string }) => Promise.resolve({ data: { id: sessionID } }),
+          list: () => Promise.resolve({ data: [] }),
+          messages: ({ sessionID }: { sessionID: string }) => {
+            if (holdMessages) {
+              holdMessages = false
+              return new Promise((resolve) => {
+                releaseMessages = () => resolve({ data: historicalMessages(sessionID) })
+              })
+            }
+            return Promise.resolve({ data: historicalMessages(sessionID) })
+          },
+          prompt: (input: { model?: { providerID: string; modelID: string } }) => {
+            prompts.push(input)
+            return Promise.resolve({
+              data: {
+                info: assistantInfo({ input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }),
+                parts: [],
+              },
+            })
+          },
+        },
+        mcp: {
+          add: () => Promise.resolve({ data: {} }),
+        },
+      } as unknown as OpencodeClient,
+      connection: {
+        sessionUpdate: () => Promise.resolve(),
+      },
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    // Case 1: late loadSession stalled on session.messages while reload + setSessionConfigOption(mode="plan") converges session
+    const s1 = await Effect.runPromise(service.newSession({ cwd: "/workspace-late-restore", mcpServers: [] }))
+    expect(select(s1, "model")?.currentValue).toBe("openai/gpt-5.4")
+
+    holdMessages = true
+    const loadPromise = Effect.runPromise(
+      service.loadSession({ sessionId: s1.sessionId, cwd: "/workspace-late-restore", mcpServers: [] }),
+    )
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(releaseMessages).toBeDefined()
+
+    currentSnap = snapNew
+    const switched1 = await Effect.runPromise(
+      service.setSessionConfigOption({ sessionId: s1.sessionId, configId: "mode", value: "plan" }),
+    )
+    expect(select(switched1, "model")?.currentValue).toBe("openai/gpt-5.5")
+
+    releaseMessages!()
+    releaseMessages = undefined
+    const loadedRes = await loadPromise
+    expect(select(loadedRes, "model")?.currentValue).toBe("openai/gpt-5.5")
+    expect(select(loadedRes, "mode")?.currentValue).toBe("plan")
+
+    await Effect.runPromise(service.prompt({ sessionId: s1.sessionId, prompt: [{ type: "text", text: "hi" }] }))
+    expect(prompts[0]?.model).toEqual({ providerID: "openai", modelID: "gpt-5.5" })
+
+    // Case 2: late resumeSession stalled on session.messages while reload + setSessionConfigOption(mode="plan") converges session
+    currentSnap = snapOld
+    const s2 = await Effect.runPromise(service.newSession({ cwd: "/workspace-late-restore", mcpServers: [] }))
+    expect(select(s2, "model")?.currentValue).toBe("openai/gpt-5.4")
+
+    holdMessages = true
+    const resumePromise = Effect.runPromise(
+      service.resumeSession({ sessionId: s2.sessionId, cwd: "/workspace-late-restore", mcpServers: [] }),
+    )
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(releaseMessages).toBeDefined()
+
+    currentSnap = snapNew
+    const switched2 = await Effect.runPromise(
+      service.setSessionConfigOption({ sessionId: s2.sessionId, configId: "mode", value: "plan" }),
+    )
+    expect(select(switched2, "model")?.currentValue).toBe("openai/gpt-5.5")
+
+    releaseMessages!()
+    releaseMessages = undefined
+    const resumedRes = await resumePromise
+    expect(select(resumedRes, "model")?.currentValue).toBe("openai/gpt-5.5")
+    expect(select(resumedRes, "mode")?.currentValue).toBe("plan")
+
+    await Effect.runPromise(service.prompt({ sessionId: s2.sessionId, prompt: [{ type: "text", text: "hi" }] }))
+    expect(prompts[1]?.model).toEqual({ providerID: "openai", modelID: "gpt-5.5" })
+  })
 })
 
 function assistantInfo(

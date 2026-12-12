@@ -1277,7 +1277,14 @@ function officialOAuthOrigin(providerID: string, stored?: Auth.Info, fallbackApi
 export function envBaseURL(
   providerID: string,
   envs: Record<string, string | undefined> = process.env,
+  npm?: string,
 ): string | undefined {
+  if (npm) {
+    if (npm === "@ai-sdk/openai") return envs["OPENAI_BASE_URL"] || undefined
+    if (npm === "@ai-sdk/anthropic") return envs["ANTHROPIC_BASE_URL"] || undefined
+    if (npm === "gitlab-ai-provider") return envs["GITLAB_INSTANCE_URL"] || undefined
+    return undefined
+  }
   if (providerID === "openai") return envs["OPENAI_BASE_URL"] || undefined
   if (providerID === "anthropic") return envs["ANTHROPIC_BASE_URL"] || undefined
   if (providerID === "gitlab") return envs["GITLAB_INSTANCE_URL"] || undefined
@@ -1302,9 +1309,10 @@ export function isCustomEndpoint(
 
 interface ConfiguredProvider {
   api?: string
+  npm?: string
   env?: string[]
   options?: Record<string, unknown>
-  models?: Record<string, { provider?: { api?: string } }>
+  models?: Record<string, { provider?: { api?: string; npm?: string } }>
 }
 
 function hasExplicitProviderApiKey(cfgProvider?: ConfiguredProvider): boolean {
@@ -1329,7 +1337,7 @@ function providerConfiguredEndpoint(
   if (baseURL) return baseURL
   if (instanceUrl) return instanceUrl
   if (typeof cfgProvider?.api === "string" && cfgProvider.api !== "") return cfgProvider.api
-  if (providerID && envs) return envBaseURL(providerID, envs)
+  if (providerID && envs) return envBaseURL(providerID, envs, cfgProvider?.npm)
   return undefined
 }
 
@@ -1352,7 +1360,7 @@ export function customEndpointModelsFromConfig(
       (typeof cfg?.options?.baseURL === "string" && cfg.options.baseURL !== "") ||
       (typeof cfg?.options?.instanceUrl === "string" && cfg.options.instanceUrl !== "") ||
       (typeof cfg?.api === "string" && cfg.api !== "") ||
-      Boolean(envBaseURL(id, envs))
+      Boolean(envBaseURL(id, envs, cfg?.npm))
     if (hasProviderEndpoint) continue
     const models = Object.entries(cfg?.models ?? {})
       .filter(([, model]) => typeof model?.provider?.api === "string" && model.provider.api !== "")
@@ -1391,12 +1399,14 @@ export function modelEndpointOrigin(
       : undefined
   const expand = (value?: string) => value?.replace(/\$\{([^}]+)\}/g, (item, key) => envs[String(key)] ?? item)
   if (ref.providerID === "gitlab") {
-    const inst = expand(model.api.url || instanceUrl || baseURL || envBaseURL("gitlab", envs)) || officialOAuthOrigin("gitlab")
+    const inst =
+      expand(model.api.url || instanceUrl || baseURL || envBaseURL("gitlab", envs)) || officialOAuthOrigin("gitlab")
     const instOrigin = endpointOrigin(inst)
     const gw = expand(aiGatewayUrl || (instOrigin && instOrigin !== "https://gitlab.com" ? inst : undefined))
     return combineEndpointOrigins(inst, gw)
   }
-  const url = baseURL || model.api.url || aiGatewayUrl || instanceUrl || envBaseURL(ref.providerID, envs)
+  const url =
+    baseURL || model.api.url || aiGatewayUrl || instanceUrl || envBaseURL(ref.providerID, envs, model.api.npm)
   return endpointOrigin(expand(url) || officialOAuthOrigin(ref.providerID))
 }
 
@@ -1488,7 +1498,7 @@ function resolveModelEndpoint(
   if (baseURL) return baseURL
   if (aiGatewayUrl) return aiGatewayUrl
   if (instanceUrl) return instanceUrl
-  return envBaseURL(model.providerID, envs)
+  return envBaseURL(model.providerID, envs, model.api.npm)
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Provider") {}
