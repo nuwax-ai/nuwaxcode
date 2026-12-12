@@ -824,6 +824,24 @@ const itCatalogWithPublicApis = providerWithCatalog((catalog) => ({
           ...catalog.openai,
           api: "https://api.openai.com/v1",
         },
+        "opencode-team": {
+          ...catalog.openai,
+          id: "opencode-team",
+          name: "OpenCode Team OpenAI",
+          npm: "@ai-sdk/openai",
+          api: "https://api.openai.com/v1",
+        },
+      }
+    : {}),
+  ...(catalog.anthropic
+    ? {
+        "opencode-team-anthropic": {
+          ...catalog.anthropic,
+          id: "opencode-team-anthropic",
+          name: "OpenCode Team Anthropic",
+          npm: "@ai-sdk/anthropic",
+          api: "https://api.anthropic.com/v1",
+        },
       }
     : {}),
 }))
@@ -917,6 +935,74 @@ itCatalogWithPublicApis.instance(
       "http://127.0.0.1:18432",
     )
   }),
+)
+
+itCatalogWithPublicApis.instance(
+  "custom SDK alias catalog public api does not override OPENAI_BASE_URL or ANTHROPIC_BASE_URL",
+  Effect.gen(function* () {
+    yield* set("OPENAI_BASE_URL", "http://127.0.0.1:18432/v1")
+    yield* set("ANTHROPIC_BASE_URL", "http://127.0.0.1:18433/v1")
+
+    const urls: string[] = []
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+          urls.push(url)
+          return new Response(JSON.stringify({ error: { message: "stop" } }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          })
+        }) as typeof fetch),
+      ),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+
+    const svc = yield* Provider.Service
+    const providers = yield* svc.list()
+
+    const teamOpenAI = yield* svc.getModel(ProviderV2.ID.make("opencode-team"), ModelV2.ID.make("gpt-5.4"))
+    expect(teamOpenAI.api.url).toBe("")
+    yield* invokeLanguage(yield* svc.getLanguage(teamOpenAI))
+    expect(urls.length).toBeGreaterThanOrEqual(1)
+    expect(urls.some((u) => u.includes("api.openai.com"))).toBe(false)
+    expect(urls.every((u) => u.startsWith("http://127.0.0.1:18432/v1/"))).toBe(true)
+    expect(Provider.modelEndpointOrigin(providers, { providerID: "opencode-team", modelID: "gpt-5.4" })).toBe(
+      "http://127.0.0.1:18432",
+    )
+
+    urls.length = 0
+    const teamAnthropic = yield* svc.getModel(
+      ProviderV2.ID.make("opencode-team-anthropic"),
+      ModelV2.ID.make("claude-sonnet-4-5"),
+    )
+    expect(teamAnthropic.api.url).toBe("")
+    yield* invokeLanguage(yield* svc.getLanguage(teamAnthropic))
+    expect(urls.length).toBeGreaterThanOrEqual(1)
+    expect(urls.some((u) => u.includes("api.anthropic.com"))).toBe(false)
+    expect(urls.every((u) => u.startsWith("http://127.0.0.1:18433/v1/"))).toBe(true)
+    expect(
+      Provider.modelEndpointOrigin(providers, {
+        providerID: "opencode-team-anthropic",
+        modelID: "claude-sonnet-4-5",
+      }),
+    ).toBe("http://127.0.0.1:18433")
+
+    // Official opencode catalog model keeps its opencode.ai gateway URL even when OPENAI_BASE_URL is set
+    const opencodeModel = providers[ProviderV2.ID.make("opencode")]?.models["gpt-5.4"]
+    if (opencodeModel) {
+      expect(opencodeModel.api.url).toContain("opencode.ai")
+    }
+  }),
+  {
+    config: {
+      provider: {
+        "opencode-team": { options: { apiKey: "intranet-team-openai-key" } },
+        "opencode-team-anthropic": { options: { apiKey: "intranet-team-anthropic-key" } },
+        opencode: { options: { apiKey: "zen-key" } },
+      },
+    },
+  },
 )
 
 it.instance(

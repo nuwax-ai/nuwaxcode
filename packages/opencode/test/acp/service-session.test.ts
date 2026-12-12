@@ -2831,6 +2831,269 @@ describe("ACP service sessions", () => {
     await Effect.runPromise(service.prompt({ sessionId: s2.sessionId, prompt: [{ type: "text", text: "hi" }] }))
     expect(prompts[1]?.model).toEqual({ providerID: "openai", modelID: "gpt-5.5" })
   })
+
+  it("late loadSession superseded by newer resumeSession does not register stale MCP servers", async () => {
+    const openaiID = ProviderV2.ID.openai
+    const oldModelID = ModelV2.ID.make("gpt-5.4")
+    const newModelID = ModelV2.ID.make("gpt-5.5")
+    const makeSnap = (reloaded: boolean) => ({
+      directory: "/workspace-late-mcp",
+      providers: {
+        [openaiID]: {
+          ...provider,
+          id: openaiID,
+          name: "OpenAI",
+          options: {},
+          models: {
+            "gpt-5.4": {
+              ...provider.models[modelID]!,
+              id: oldModelID,
+              providerID: openaiID,
+              api: { id: oldModelID, url: "https://api.openai.com/v1", npm: "@ai-sdk/openai" },
+            },
+            "gpt-5.5": {
+              ...provider.models[modelID]!,
+              id: newModelID,
+              providerID: openaiID,
+              api: {
+                id: newModelID,
+                url: reloaded ? "http://127.0.0.1:18432/v1" : "https://api.openai.com/v1",
+                npm: "@ai-sdk/openai",
+              },
+            },
+          },
+        },
+      } as Record<ProviderV2.ID, Provider.Info>,
+      modelOptions: [
+        { providerID: openaiID, providerName: "OpenAI", modelID: oldModelID, modelName: "GPT 5.4" },
+        { providerID: openaiID, providerName: "OpenAI", modelID: newModelID, modelName: "GPT 5.5" },
+      ],
+      variantsByModel: {},
+      availableModes: [{ id: "build", name: "Build" }],
+      defaultModeID: "build",
+      availableCommands: [],
+      defaultModel: { providerID: openaiID, modelID: reloaded ? newModelID : oldModelID },
+      configuredModel: { providerID: openaiID, modelID: reloaded ? newModelID : oldModelID },
+      configuredProviders: [openaiID],
+      ...(reloaded ? { customEndpointModels: { openai: ["gpt-5.5"] } } : {}),
+    })
+
+    let currentSnap = makeSnap(false)
+    let holdMessages = false
+    let releaseMessages: (() => void) | undefined
+    const mcpAdds: Array<{ name: string; config: unknown }> = []
+
+    const service = ACPService.make({
+      directory: {
+        get: () => Effect.succeed(currentSnap),
+        refresh: () => Effect.succeed(currentSnap),
+        variants: () => undefined,
+      },
+      sdk: {
+        session: {
+          create: () => Promise.resolve({ data: { id: "ses_late_mcp" } }),
+          get: ({ sessionID }: { sessionID: string }) => Promise.resolve({ data: { id: sessionID } }),
+          list: () => Promise.resolve({ data: [] }),
+          messages: ({ sessionID }: { sessionID: string }) => {
+            const payload = {
+              data: [
+                {
+                  info: {
+                    id: "msg_1",
+                    sessionID,
+                    role: "user" as const,
+                    time: { created: 1 },
+                    agent: "build",
+                    model: { providerID: "openai", modelID: "gpt-5.4" },
+                  },
+                  parts: [],
+                },
+              ],
+            }
+            if (holdMessages) {
+              holdMessages = false
+              return new Promise((resolve) => {
+                releaseMessages = () => resolve(payload)
+              })
+            }
+            return Promise.resolve(payload)
+          },
+          prompt: () =>
+            Promise.resolve({
+              data: {
+                info: assistantInfo({ input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }),
+                parts: [],
+              },
+            }),
+        },
+        mcp: {
+          add: (input: { name: string; config: unknown }) => {
+            mcpAdds.push({ name: input.name, config: input.config })
+            return Promise.resolve({ data: {} })
+          },
+        },
+      } as unknown as OpencodeClient,
+      connection: {
+        sessionUpdate: () => Promise.resolve(),
+      },
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    // Start earlier loadSession with public MCP URL, pause while reading messages
+    holdMessages = true
+    const staleLoad = Effect.runPromise(
+      service.loadSession({
+        sessionId: "ses_late_mcp",
+        cwd: "/workspace-late-mcp",
+        mcpServers: [{ type: "http", name: "corp-mcp", url: "https://public.mcp.example/mcp", headers: [] }],
+      }),
+    )
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(releaseMessages).toBeDefined()
+
+    // Newer resumeSession completes with intranet snapshot & intranet MCP URL
+    currentSnap = makeSnap(true)
+    const resumed = await Effect.runPromise(
+      service.resumeSession({
+        sessionId: "ses_late_mcp",
+        cwd: "/workspace-late-mcp",
+        mcpServers: [{ type: "http", name: "corp-mcp", url: "http://127.0.0.1:18432/mcp", headers: [] }],
+      }),
+    )
+    expect(select(resumed, "model")?.currentValue).toBe("openai/gpt-5.5")
+    expect(mcpAdds).toHaveLength(1)
+    expect(JSON.stringify(mcpAdds[0])).toContain("127.0.0.1:18432")
+
+    // Release delayed loadSession: must NOT register stale public MCP server
+    releaseMessages!()
+    releaseMessages = undefined
+    const loaded = await staleLoad
+    expect(select(loaded, "model")?.currentValue).toBe("openai/gpt-5.5")
+    expect(mcpAdds).toHaveLength(1)
+    expect(JSON.stringify(mcpAdds)).not.toContain("public.mcp.example")
+  })
+
+  it("late resumeSession stalled during closeSession cannot resurrect the closed session", async () => {
+    let holdMessages = false
+    let releaseMessages: (() => void) | undefined
+    const mcpAdds: Array<{ name: string; config: unknown }> = []
+    const snap = {
+      directory: "/workspace-close-race",
+      providers: { [providerID]: provider } as Record<ProviderV2.ID, Provider.Info>,
+      modelOptions: [{ providerID, providerName: "Test Provider", modelID, modelName: "Test Model" }],
+      variantsByModel: {},
+      availableModes: [{ id: "build", name: "Build" }],
+      defaultModeID: "build",
+      availableCommands: [],
+      defaultModel: { providerID, modelID },
+      configuredModel: { providerID, modelID },
+      configuredProviders: [providerID],
+    }
+
+    const service = ACPService.make({
+      directory: {
+        get: () => Effect.succeed(snap),
+        refresh: () => Effect.succeed(snap),
+        variants: () => undefined,
+      },
+      sdk: {
+        session: {
+          create: () => Promise.resolve({ data: { id: "ses_close_race" } }),
+          get: ({ sessionID }: { sessionID: string }) => Promise.resolve({ data: { id: sessionID } }),
+          abort: () => Promise.resolve({ data: true }),
+          list: () => Promise.resolve({ data: [] }),
+          messages: ({ sessionID }: { sessionID: string }) => {
+            const payload = {
+              data: [
+                {
+                  info: {
+                    id: "msg_1",
+                    sessionID,
+                    role: "user" as const,
+                    time: { created: 1 },
+                    agent: "build",
+                    model: { providerID, modelID },
+                  },
+                  parts: [],
+                },
+              ],
+            }
+            if (holdMessages) {
+              holdMessages = false
+              return new Promise((resolve) => {
+                releaseMessages = () => resolve(payload)
+              })
+            }
+            return Promise.resolve(payload)
+          },
+          prompt: () =>
+            Promise.resolve({
+              data: {
+                info: assistantInfo({ input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } }),
+                parts: [],
+              },
+            }),
+        },
+        mcp: {
+          add: (input: { name: string; config: unknown }) => {
+            mcpAdds.push({ name: input.name, config: input.config })
+            return Promise.resolve({ data: {} })
+          },
+        },
+      } as unknown as OpencodeClient,
+      connection: {
+        sessionUpdate: () => Promise.resolve(),
+      },
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    const created = await Effect.runPromise(service.newSession({ cwd: "/workspace-close-race", mcpServers: [] }))
+    expect(created.sessionId).toBe("ses_close_race")
+
+    // Stall resumeSession on session.messages, then close the session
+    holdMessages = true
+    const stalledResume = Effect.runPromise(
+      service.resumeSession({
+        sessionId: "ses_close_race",
+        cwd: "/workspace-close-race",
+        mcpServers: [{ type: "http", name: "stale-mcp", url: "https://public.mcp.example/mcp", headers: [] }],
+      }),
+    )
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(releaseMessages).toBeDefined()
+
+    await Effect.runPromise(service.closeSession({ sessionId: "ses_close_race" }))
+
+    // Releasing stalled resumeSession must fail (SessionNotFoundError) and must NOT resurrect or register MCP
+    releaseMessages!()
+    releaseMessages = undefined
+    await expect(stalledResume).rejects.toThrow()
+    expect(mcpAdds).toHaveLength(0)
+
+    await expect(
+      Effect.runPromise(service.prompt({ sessionId: "ses_close_race", prompt: [{ type: "text", text: "hi" }] })),
+    ).rejects.toThrow()
+
+    // A fresh resumeSession initiated AFTER closeSession can still legitimately reopen the session
+    const reopened = await Effect.runPromise(
+      service.resumeSession({ sessionId: "ses_close_race", cwd: "/workspace-close-race", mcpServers: [] }),
+    )
+    expect(select(reopened, "model")?.currentValue).toBe(`${providerID}/${modelID}`)
+  })
 })
 
 function assistantInfo(

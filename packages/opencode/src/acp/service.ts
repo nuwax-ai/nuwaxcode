@@ -84,8 +84,12 @@ export function make(input: {
   const directoryService = input.directory ?? makeDirectoryService(input.sdk)
   const registeredMcp = new Map<string, Set<string>>()
   const sessionSnapshots = new Map<string, { snapshot: Directory.Snapshot; seq: number }>()
+  const closedSessions = new Map<string, number>()
   const sessionLocks = KeyedMutex.makeUnsafe<string>()
   let snapshotLoadSeq = 0
+
+  const isStaleSessionAction = (sessionId: string, seq: number) =>
+    (sessionSnapshots.get(sessionId)?.seq ?? 0) > seq || (closedSessions.get(sessionId) ?? 0) > seq
   const invalidateDirectory = (directory?: string) => {
     const effect = directoryService.invalidate?.(directory)
     if (effect) Effect.runSync(effect)
@@ -270,9 +274,12 @@ export function make(input: {
       modeId,
       systemPrompt: metaSystemPrompt,
     })
+    closedSessions.delete(state.id)
     recordSessionSnapshot(state.id, loaded)
 
-    yield* registerMcpServers(input.sdk, registeredMcp, params.cwd, state.id, params.mcpServers)
+    yield* registerMcpServers(input.sdk, registeredMcp, params.cwd, state.id, params.mcpServers, () =>
+      isStaleSessionAction(state.id, loaded.seq),
+    )
     yield* sendAvailableCommands(input.connection, state.id, snapshot)
 
     const response = {
@@ -297,12 +304,22 @@ export function make(input: {
   }) {
     return yield* sessionLocks.withLock(params.sessionId)(
       Effect.gen(function* () {
+        // A load/resume initiated before session/close must never resurrect the closed session.
+        const closedSeq = closedSessions.get(params.sessionId)
+        if (closedSeq !== undefined && params.initialSeq < closedSeq) {
+          return yield* new ACPError.SessionNotFoundError({ sessionId: params.sessionId })
+        }
         const previous = sessionSnapshots.get(params.sessionId)
         const existing = yield* session.tryGet(params.sessionId)
         // A late load/resume that started before a newer update/reconciliation must never
-        // overwrite the already-converged session back to an older historical model.
+        // overwrite the already-converged session back to an older historical model or MCP set.
         if (existing && previous && params.initialSeq < previous.seq) {
-          return yield* reconcileSessionSnapshotLocked(params.sessionId, params.latestLoaded)
+          const reconciled = yield* reconcileSessionSnapshotLocked(params.sessionId, params.latestLoaded)
+          return {
+            ...reconciled,
+            superseded: true,
+            seq: sessionSnapshots.get(params.sessionId)?.seq ?? previous.seq,
+          }
         }
         const activeLoaded =
           previous && params.latestLoaded.seq < previous.seq && previous.snapshot !== params.latestLoaded.snapshot
@@ -323,8 +340,9 @@ export function make(input: {
             params.restored.modeId ??
             (activeSnapshot.availableModes.length > 0 ? activeSnapshot.defaultModeID : undefined),
         })
+        closedSessions.delete(state.id)
         recordSessionSnapshot(state.id, activeLoaded)
-        return { state, snapshot: activeSnapshot }
+        return { state, snapshot: activeSnapshot, superseded: false, seq: activeLoaded.seq }
       }),
     )
   })
@@ -341,7 +359,7 @@ export function make(input: {
     )
     const restored = restoreFromMessages(messages.map((item) => item.info))
     const latestLoaded = yield* loadDirectorySnapshot(params.cwd)
-    const { state, snapshot } = yield* restoreSessionState({
+    const { state, snapshot, superseded, seq } = yield* restoreSessionState({
       sessionId: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers,
@@ -350,9 +368,13 @@ export function make(input: {
       latestLoaded,
     })
 
-    yield* registerMcpServers(input.sdk, registeredMcp, params.cwd, state.id, params.mcpServers)
-    yield* sendAvailableCommands(input.connection, state.id, snapshot)
-    yield* replayMessages(events, messages)
+    if (!superseded) {
+      yield* registerMcpServers(input.sdk, registeredMcp, params.cwd, state.id, params.mcpServers, () =>
+        isStaleSessionAction(state.id, seq),
+      )
+      yield* sendAvailableCommands(input.connection, state.id, snapshot)
+      yield* replayMessages(events, messages)
+    }
 
     return {
       configOptions: configOptions(snapshot, {
@@ -425,7 +447,7 @@ export function make(input: {
     )
     const restored = restoreFromMessages(messages.map((item) => item.info))
     const latestLoaded = yield* loadDirectorySnapshot(params.cwd)
-    const { state, snapshot } = yield* restoreSessionState({
+    const { state, snapshot, superseded, seq } = yield* restoreSessionState({
       sessionId: params.sessionId,
       cwd: params.cwd,
       mcpServers: params.mcpServers ?? [],
@@ -434,9 +456,13 @@ export function make(input: {
       latestLoaded,
     })
 
-    yield* registerMcpServers(input.sdk, registeredMcp, params.cwd, state.id, params.mcpServers ?? [])
-    yield* sendAvailableCommands(input.connection, state.id, snapshot)
-    yield* replayMessages(events, messages)
+    if (!superseded) {
+      yield* registerMcpServers(input.sdk, registeredMcp, params.cwd, state.id, params.mcpServers ?? [], () =>
+        isStaleSessionAction(state.id, seq),
+      )
+      yield* sendAvailableCommands(input.connection, state.id, snapshot)
+      yield* replayMessages(events, messages)
+    }
 
     return {
       configOptions: configOptions(snapshot, {
@@ -461,6 +487,12 @@ export function make(input: {
   const closeSession = Effect.fn("ACP.closeSession")(function* (params: CloseSessionRequest) {
     const removed = yield* sessionLocks.withLock(params.sessionId)(
       Effect.gen(function* () {
+        const closedSeq = ++snapshotLoadSeq
+        closedSessions.set(params.sessionId, closedSeq)
+        if (closedSessions.size > 1000) {
+          const oldest = closedSessions.keys().next().value
+          if (oldest !== undefined) closedSessions.delete(oldest)
+        }
         const state = yield* session.remove(params.sessionId)
         registeredMcp.delete(params.sessionId)
         sessionSnapshots.delete(params.sessionId)
@@ -498,7 +530,7 @@ export function make(input: {
     )
     const restored = restoreFromMessages(messages.map((item) => item.info))
     const latestLoaded = yield* loadDirectorySnapshot(params.cwd)
-    const { state, snapshot } = yield* restoreSessionState({
+    const { state, snapshot, superseded, seq } = yield* restoreSessionState({
       sessionId: forked.id,
       cwd: params.cwd,
       mcpServers: params.mcpServers ?? [],
@@ -507,9 +539,13 @@ export function make(input: {
       latestLoaded,
     })
 
-    yield* registerMcpServers(input.sdk, registeredMcp, params.cwd, state.id, params.mcpServers ?? [])
-    yield* sendAvailableCommands(input.connection, state.id, snapshot)
-    yield* replayMessages(events, messages)
+    if (!superseded) {
+      yield* registerMcpServers(input.sdk, registeredMcp, params.cwd, state.id, params.mcpServers ?? [], () =>
+        isStaleSessionAction(state.id, seq),
+      )
+      yield* sendAvailableCommands(input.connection, state.id, snapshot)
+      yield* replayMessages(events, messages)
+    }
 
     return {
       sessionId: state.id,
@@ -1264,7 +1300,9 @@ function registerMcpServers(
   directory: string,
   sessionId: string,
   servers: readonly McpServer[],
+  isStale?: () => boolean,
 ) {
+  if (isStale?.()) return Effect.void
   const started = performance.now()
   const current = registered.get(sessionId) ?? new Set<string>()
   registered.set(sessionId, current)
@@ -1280,21 +1318,24 @@ function registerMcpServers(
         return true
       })
       .map((entry) =>
-        request(
-          () =>
-            sdk.mcp.add(
-              {
-                directory,
-                name: entry.server.name,
-                config: entry.config,
-              },
-              { throwOnError: true },
-            ),
-          "mcp",
-        ).pipe(
-          Effect.tap(() => Effect.sync(() => current.add(mcpRegistrationKey(entry.server.name, entry.config)))),
-          Effect.ignore,
-        ),
+        Effect.suspend(() => {
+          if (isStale?.()) return Effect.void
+          return request(
+            () =>
+              sdk.mcp.add(
+                {
+                  directory,
+                  name: entry.server.name,
+                  config: entry.config,
+                },
+                { throwOnError: true },
+              ),
+            "mcp",
+          ).pipe(
+            Effect.tap(() => Effect.sync(() => current.add(mcpRegistrationKey(entry.server.name, entry.config)))),
+            Effect.ignore,
+          )
+        }),
       ),
     { concurrency: "unbounded" },
   ).pipe(

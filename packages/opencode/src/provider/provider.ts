@@ -1274,6 +1274,13 @@ function officialOAuthOrigin(providerID: string, stored?: Auth.Info, fallbackApi
   return fallbackApi || undefined
 }
 
+function sdkOfficialOrigin(npm?: string): string | undefined {
+  if (npm === "@ai-sdk/openai") return "https://api.openai.com"
+  if (npm === "@ai-sdk/anthropic") return "https://api.anthropic.com"
+  if (npm === "gitlab-ai-provider") return "https://gitlab.com"
+  return undefined
+}
+
 export function envBaseURL(
   providerID: string,
   envs: Record<string, string | undefined> = process.env,
@@ -1324,6 +1331,7 @@ function providerConfiguredEndpoint(
   cfgProvider?: ConfiguredProvider,
   providerID?: string,
   envs?: Record<string, string | undefined>,
+  fallbackNpm?: string,
 ): string | undefined {
   const instanceUrl =
     typeof cfgProvider?.options?.instanceUrl === "string" && cfgProvider.options.instanceUrl !== ""
@@ -1337,7 +1345,7 @@ function providerConfiguredEndpoint(
   if (baseURL) return baseURL
   if (instanceUrl) return instanceUrl
   if (typeof cfgProvider?.api === "string" && cfgProvider.api !== "") return cfgProvider.api
-  if (providerID && envs) return envBaseURL(providerID, envs, cfgProvider?.npm)
+  if (providerID && envs) return envBaseURL(providerID, envs, cfgProvider?.npm ?? fallbackNpm)
   return undefined
 }
 
@@ -1895,22 +1903,33 @@ export const layer = Layer.effect(
 
         // Clear catalog-inherited model.api.url when a higher-priority provider endpoint is configured
         // (GitLab instanceUrl/baseURL/api/GITLAB_INSTANCE_URL, or SDK env baseURL such as OPENAI_BASE_URL /
-        // ANTHROPIC_BASE_URL), keeping only explicit per-model config overrides (models.<id>.provider.api).
+        // ANTHROPIC_BASE_URL), keeping only explicit per-model config overrides (models.<id>.provider.api)
+        // and non-official catalog gateways (such as opencode's https://opencode.ai/zen/v1).
         for (const [providerID, entry] of Object.entries(database)) {
           const cfgProvider = cfg.provider?.[providerID]
-          const clearCatalogUrls =
-            providerID === "gitlab"
-              ? Boolean(providerConfiguredEndpoint(cfgProvider, "gitlab", envs))
-              : Boolean(
-                  envBaseURL(providerID, envs) &&
-                    !(typeof cfgProvider?.options?.baseURL === "string" && cfgProvider.options.baseURL !== "") &&
-                    !(typeof cfgProvider?.api === "string" && cfgProvider.api !== ""),
-                )
-          if (!clearCatalogUrls) continue
+          const hasExplicitProviderUrl =
+            (typeof cfgProvider?.options?.baseURL === "string" && cfgProvider.options.baseURL !== "") ||
+            (typeof cfgProvider?.api === "string" && cfgProvider.api !== "")
+          const clearAllForGitlab =
+            providerID === "gitlab" &&
+            Boolean(providerConfiguredEndpoint(cfgProvider, "gitlab", envs, modelsDev["gitlab"]?.npm))
           entry.models = mapValues(entry.models, (m, modelID) => {
+            if (!m.api.url) return m
             const explicitModelApi = cfgProvider?.models?.[modelID]?.provider?.api
             if (typeof explicitModelApi === "string" && explicitModelApi !== "") return m
-            return m.api.url ? { ...m, api: { ...m.api, url: "" } } : m
+            if (clearAllForGitlab) return { ...m, api: { ...m.api, url: "" } }
+            if (hasExplicitProviderUrl) return m
+            if (!envBaseURL(providerID, envs, m.api.npm)) return m
+            const official = sdkOfficialOrigin(m.api.npm)
+            if (
+              providerID === "openai" ||
+              providerID === "anthropic" ||
+              providerID === "gitlab" ||
+              (official !== undefined && endpointOrigin(m.api.url) === official)
+            ) {
+              return { ...m, api: { ...m.api, url: "" } }
+            }
+            return m
           })
         }
 
@@ -1934,7 +1953,12 @@ export const layer = Layer.effect(
           if (!isProviderAllowed(providerID)) continue
           if (authInfo.type === "api") {
             const cfgProvider = cfg.provider?.[providerID]
-            const configuredEndpoint = providerConfiguredEndpoint(cfgProvider, providerID, envs)
+            const configuredEndpoint = providerConfiguredEndpoint(
+              cfgProvider,
+              providerID,
+              envs,
+              modelsDev[providerID]?.npm,
+            )
             const catalogApi = modelsDev[providerID]?.api
             // Keep env credentials and source="env" intact when pointing at a custom gateway.
             if (
