@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
 import {
   CodexAuthPlugin,
   parseJwtClaims,
@@ -140,6 +140,59 @@ describe("plugin.codex", () => {
     await enabled.dispose?.()
   })
 
+  test("stored OAuth login skips dummy key and Codex fetch when provider configures a custom baseURL", async () => {
+    const auth = { type: "oauth" as const, refresh: "refresh", access: "oauth-access", expires: Date.now() + 3_600_000 }
+    const hooks = await CodexAuthPlugin({} as never)
+
+    const loaded = await hooks.auth!.loader!(async () => auth as never, {
+      options: { baseURL: "https://gateway.example.com/v1" },
+    } as never)
+
+    expect(loaded.apiKey).toBeUndefined()
+    expect(loaded.fetch).toBeUndefined()
+  })
+
+  test("stored OAuth login does not take over a per-request custom base URL", async () => {
+    const auth = { type: "oauth" as const, refresh: "refresh", access: "oauth-access", expires: Date.now() + 3_600_000 }
+    const calls: { url: string; authorization: string | null }[] = []
+    const fetchSpy = recordFetch(calls)
+
+    try {
+      const hooks = await CodexAuthPlugin({} as never)
+      const loaded = await hooks.auth!.loader!(async () => auth as never, {} as never)
+
+      await loaded.fetch!("https://gateway.example.com/v1/responses", {
+        method: "POST",
+        headers: { authorization: "Bearer configured-key" },
+      })
+
+      expect(calls).toEqual([
+        { url: "https://gateway.example.com/v1/responses", authorization: "Bearer configured-key" },
+      ])
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
+  test("stored OAuth login still routes official OpenAI requests to the Codex endpoint", async () => {
+    const auth = { type: "oauth" as const, refresh: "refresh", access: "oauth-access", expires: Date.now() + 3_600_000 }
+    const calls: { url: string; authorization: string | null }[] = []
+    const fetchSpy = recordFetch(calls)
+
+    try {
+      const hooks = await CodexAuthPlugin({} as never)
+      const loaded = await hooks.auth!.loader!(async () => auth as never, {} as never)
+
+      await loaded.fetch!("https://api.openai.com/v1/responses", { method: "POST" })
+
+      expect(calls).toEqual([
+        { url: "https://chatgpt.com/backend-api/codex/responses", authorization: "Bearer oauth-access" },
+      ])
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
   test("deduplicates concurrent Codex token refreshes", async () => {
     let auth = {
       type: "oauth" as const,
@@ -237,6 +290,15 @@ describe("plugin.codex", () => {
     ])
   })
 })
+
+// Bun's fetch carries extra members (preconnect), so the stand-in is asserted to the full type.
+function recordFetch(calls: { url: string; authorization: string | null }[]) {
+  const implementation = ((input: URL | Request | string, init?: RequestInit) => {
+    calls.push({ url: String(input), authorization: new Headers(init?.headers).get("authorization") })
+    return Promise.resolve(new Response("{}", { status: 200 }))
+  }) as typeof fetch
+  return spyOn(globalThis, "fetch").mockImplementation(implementation)
+}
 
 async function waitFor(predicate: () => boolean) {
   const started = Date.now()

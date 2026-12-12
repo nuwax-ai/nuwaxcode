@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test"
+import { afterEach, expect, spyOn, test } from "bun:test"
 import { mkdir, unlink } from "fs/promises"
 import path from "path"
 import { Effect, Layer } from "effect"
@@ -143,6 +143,106 @@ it.instance(
     expect(providers[ProviderV2.ID.openai]).toBeUndefined()
   }),
   { config: { enabled_providers: ["anthropic"] } },
+)
+
+// A stored Copilot login makes its model hook call the Copilot API while providers are listed.
+const seedCopilotLogin = Effect.gen(function* () {
+  const authPath = path.join(Global.Path.data, "auth.json")
+  const original = yield* Effect.promise(() => Filesystem.readText(authPath).catch(() => undefined))
+  yield* Effect.acquireRelease(
+    Effect.promise(() =>
+      Filesystem.write(
+        authPath,
+        JSON.stringify({
+          "github-copilot": { type: "oauth", refresh: "refresh", access: "access", expires: Date.now() + 3_600_000 },
+        }),
+      ),
+    ),
+    () =>
+      Effect.promise(async () => {
+        if (original !== undefined) await Filesystem.write(authPath, original)
+        else await unlink(authPath).catch(() => undefined)
+      }),
+  )
+})
+
+const recordFetch = Effect.acquireRelease(
+  Effect.sync(() => {
+    const urls: string[] = []
+    // Bun's fetch carries extra members (preconnect), so the stand-in is asserted to the full type.
+    const implementation = ((input: URL | Request | string) => {
+      urls.push(String(input))
+      return Promise.resolve(Response.json({ data: [] }))
+    }) as typeof fetch
+    const spy = spyOn(globalThis, "fetch").mockImplementation(implementation)
+    return { urls, spy }
+  }),
+  ({ spy }) => Effect.sync(() => spy.mockRestore()),
+)
+
+it.instance(
+  "enabled_providers keeps the model hooks of excluded providers offline",
+  Effect.gen(function* () {
+    const { urls } = yield* recordFetch
+    yield* seedCopilotLogin
+    yield* set("ANTHROPIC_API_KEY", "test-api-key")
+
+    const providers = yield* list
+
+    expect(providers[ProviderV2.ID.anthropic]).toBeDefined()
+    expect(providers[ProviderV2.ID.make("github-copilot")]).toBeUndefined()
+    expect(urls).toEqual([])
+  }),
+  { config: { enabled_providers: ["anthropic"] } },
+)
+
+it.instance(
+  "disabled_providers keeps the model hooks of excluded providers offline",
+  Effect.gen(function* () {
+    const { urls } = yield* recordFetch
+    yield* seedCopilotLogin
+    yield* set("ANTHROPIC_API_KEY", "test-api-key")
+
+    const providers = yield* list
+
+    expect(providers[ProviderV2.ID.anthropic]).toBeDefined()
+    expect(urls).toEqual([])
+  }),
+  { config: { disabled_providers: ["github-copilot"] } },
+)
+
+it.instance(
+  "a provider allowed by config still lists its models from its own API",
+  Effect.gen(function* () {
+    const { urls } = yield* recordFetch
+    yield* seedCopilotLogin
+
+    yield* list
+
+    expect(urls.some((url) => url === "https://api.githubcopilot.com/models")).toBe(true)
+  }),
+  { config: { enabled_providers: ["github-copilot"] } },
+)
+
+it.instance(
+  "stored openai OAuth keeps standard models and env apiKey when provider sets a custom baseURL",
+  Effect.gen(function* () {
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      openai: { type: "oauth", refresh: "stale-refresh", access: "stale-access", expires: 0 },
+    })
+    yield* set("OPENAI_API_KEY", "enterprise-gateway-key")
+
+    const providers = yield* list
+    const openai = providers[ProviderV2.ID.openai]
+
+    expect(openai).toBeDefined()
+    expect(openai.models["gpt-4o"]).toBeDefined()
+    expect(openai.options.baseURL).toBe("http://127.0.0.1:18432/v1")
+    expect(openai.options.apiKey).toBeUndefined()
+    expect(openai.key).toBe("enterprise-gateway-key")
+    expect(openai.options.fetch).toBeUndefined()
+  }),
+  { config: { provider: { openai: { options: { baseURL: "http://127.0.0.1:18432/v1" } } } } },
 )
 
 it.instance(
@@ -395,6 +495,48 @@ it.instance(
     expect(error.message).toContain("没有可用的模型")
   }),
   { config: { enabled_providers: [] } },
+)
+
+const seedJson = (filePath: string, value: unknown) =>
+  Effect.gen(function* () {
+    const original = yield* Effect.promise(() => Filesystem.readText(filePath).catch(() => undefined))
+    yield* Effect.acquireRelease(
+      Effect.promise(() => Filesystem.write(filePath, JSON.stringify(value))),
+      () =>
+        Effect.promise(async () => {
+          if (original !== undefined) await Filesystem.write(filePath, original)
+          else await unlink(filePath).catch(() => undefined)
+        }),
+    )
+  })
+
+it.instance(
+  "defaultModel ignores recent models outside providers declared in config",
+  Effect.gen(function* () {
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      opencode: { type: "api", key: "zen-key" },
+    })
+    yield* seedJson(path.join(Global.Path.state, "model.json"), {
+      recent: [{ providerID: "opencode", modelID: "big-pickle" }],
+    })
+
+    const model = yield* Provider.use.defaultModel()
+    expect(String(model.providerID)).toBe("intranet")
+    expect(String(model.modelID)).toBe("test-model")
+  }),
+  {
+    config: {
+      provider: {
+        intranet: {
+          name: "Intranet",
+          npm: "@ai-sdk/openai-compatible",
+          env: [],
+          models: { "test-model": { name: "Test Model", tool_call: true, limit: { context: 128000, output: 4096 } } },
+          options: { apiKey: "test-key", baseURL: "http://127.0.0.1:18432/v1" },
+        },
+      },
+    },
+  },
 )
 
 it.instance(
@@ -1840,4 +1982,29 @@ it.effect("opencode loader serves the keyless tier when the provider is configur
     expect(opencode?.models[ModelV2.ID.make("big-pickle")]).toBeDefined()
     expect(paid(providers)).toBe(0)
   }).pipe(provideMultiInstance),
+)
+
+it.instance("OPENCODE_API_KEY does not autoload opencode or opencode-go without explicit provider config", () =>
+  Effect.gen(function* () {
+    yield* set("OPENCODE_API_KEY", "enterprise-key")
+    yield* set("OPENCODE_API_BASE", "http://127.0.0.1:18432/v1")
+
+    const providers = yield* list
+    expect(providers[ProviderV2.ID.make("opencode")]).toBeUndefined()
+    expect(providers[ProviderV2.ID.make("opencode-go")]).toBeUndefined()
+  }),
+)
+
+it.instance(
+  "OPENCODE_API_KEY loads opencode and opencode-go when explicitly configured in provider block",
+  () =>
+    Effect.gen(function* () {
+      yield* set("OPENCODE_API_KEY", "opencode-key")
+
+      const providers = yield* list
+      expect(providers[ProviderV2.ID.make("opencode")]).toBeDefined()
+      expect(paid(providers)).toBeGreaterThan(0)
+      expect(providers[ProviderV2.ID.make("opencode-go")]).toBeDefined()
+    }),
+  { config: { provider: { opencode: {}, "opencode-go": {} } } },
 )

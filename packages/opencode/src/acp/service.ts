@@ -594,14 +594,20 @@ export function make(input: {
       }
 
       if (command.name === "compact") {
+        if (!model) {
+          return yield* new ACPError.ServiceFailureError({
+            service: "session",
+            safeMessage: Provider.NO_PROVIDERS_MESSAGE,
+          })
+        }
         yield* request(
           () =>
             input.sdk.session.summarize(
               {
                 sessionID: current.id,
                 directory: current.cwd,
-                providerID: selected.providerID,
-                modelID: selected.modelID,
+                providerID: model.providerID,
+                modelID: model.modelID,
               },
               { throwOnError: true },
             ),
@@ -791,7 +797,11 @@ async function loadDirectorySnapshot(sdk: OpencodeClient, directory: string) {
       Provider.Info
     >
     const defaultModelStarted = performance.now()
-    const defaultModel = defaultModelFromConfig(configResponse?.data?.model, providers)
+    const defaultModel = defaultModelFromConfig(
+      configResponse?.data?.model,
+      providers,
+      Object.keys(configResponse?.data?.provider ?? {}),
+    )
     ACPProfile.duration("acp.directory.defaultModel.resolve", defaultModelStarted, { configured: !!defaultModel })
     const modes = agents
       .filter((agent) => agent.mode !== "subagent" && agent.hidden !== true)
@@ -824,32 +834,40 @@ async function loadDirectorySnapshot(sdk: OpencodeClient, directory: string) {
   })
 }
 
+function placeholderModel(): Directory.DefaultModel {
+  return { providerID: "unknown" as ProviderV2.ID, modelID: "unknown" as ModelV2.ID }
+}
+
 function defaultModelFromConfig(
   configuredModel: string | undefined,
   providers: Record<ProviderV2.ID, Provider.Info>,
+  declared: readonly string[],
 ): Directory.DefaultModel | undefined {
   const configured = configuredModel ? Provider.parseModel(configuredModel) : undefined
   // 直接信任 config 下发的模型（v1.2.0 行为）：provider 由 custom loader 从 env 按需实例化，
   // 不要求模型项预注册——否则 openai-compatible/<custom-model> 等未预置模型会回退到 opencode/big-pickle。
   if (configured) return configured
 
-  // First-session ACP startup must not scan historical sessions just to infer
-  // a default. Configured model, opencode provider, then sorted best model keep
-  // the protocol response deterministic without extra session/message reads.
-  const opencodeProvider = providers[ProviderV2.ID.make("opencode")]
-  const opencodeModel = opencodeProvider ? Provider.sort(Object.values(opencodeProvider.models))[0] : undefined
-  if (opencodeProvider && opencodeModel) return { providerID: opencodeProvider.id, modelID: opencodeModel.id }
+  // Same rule as the server's Provider.defaultModel(): once config declares providers, only they are
+  // default candidates, so a login stored for another provider (e.g. OpenCode Zen) never takes over.
+  const candidates = declared.length
+    ? Object.values(providers).filter((provider) => declared.includes(provider.id))
+    : Object.values(providers)
 
-  const best = Provider.sort(Object.values(providers).flatMap((provider) => Object.values(provider.models)))[0]
+  // First-session ACP startup must not scan historical sessions just to infer
+  // a default. Configured model, then sorted best model keep the protocol
+  // response deterministic without extra session/message reads.
+  const best = Provider.sort(candidates.flatMap((provider) => Object.values(provider.models)))[0]
   if (best) return { providerID: best.providerID, modelID: best.id }
-  if (configured) return configured
+  // No declared provider has a model: leave the choice to the server, which reports why.
+  if (declared.length) return placeholderModel()
 }
 
 function selectDefaultModel(snapshot: Directory.Snapshot) {
   if (snapshot.defaultModel) return snapshot.defaultModel
   const model = snapshot.modelOptions[0]
   if (model) return { providerID: model.providerID, modelID: model.modelID }
-  return { providerID: "unknown" as ProviderV2.ID, modelID: "unknown" as ModelV2.ID }
+  return placeholderModel()
 }
 
 function isPlaceholderModel(ref: { providerID: ProviderV2.ID; modelID: ModelV2.ID }) {

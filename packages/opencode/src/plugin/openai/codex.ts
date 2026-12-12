@@ -9,6 +9,17 @@ import { OpenAIWebSocketPool } from "./ws-pool"
 const CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"
 const ISSUER = "https://auth.openai.com"
 const CODEX_API_ENDPOINT = "https://chatgpt.com/backend-api/codex/responses"
+const OPENAI_API_ORIGIN = "https://api.openai.com"
+
+function isCustomBaseURL(provider?: { options?: Record<string, unknown> }) {
+  const value = provider?.options?.baseURL
+  if (typeof value !== "string" || !value) return false
+  try {
+    return new URL(value).origin !== OPENAI_API_ORIGIN
+  } catch {
+    return true
+  }
+}
 const OAUTH_PORT = 1455
 const OAUTH_POLLING_SAFETY_MARGIN_MS = 3000
 const ALLOWED_MODELS = new Set(["gpt-5.5", "gpt-5.3-codex-spark", "gpt-5.4", "gpt-5.4-mini"])
@@ -363,7 +374,7 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
     provider: {
       id: "openai",
       async models(provider, ctx) {
-        if (ctx.auth?.type !== "oauth") return provider.models
+        if (ctx.auth?.type !== "oauth" || isCustomBaseURL(provider)) return provider.models
 
         return Object.fromEntries(
           Object.entries(provider.models)
@@ -395,7 +406,9 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
     },
     auth: {
       provider: "openai",
-      async loader(getAuth) {
+      async loader(getAuth, provider) {
+        // Skip OAuth dummy key, Codex transport, and WebSockets when config points OpenAI at another host.
+        if (isCustomBaseURL(provider)) return {}
         const auth = await getAuth()
         const websocketFetch = options.experimentalWebSockets
           ? OpenAIWebSocketPool.createWebSocketFetch({ httpFetch: fetch })
@@ -416,6 +429,14 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
         return {
           apiKey: OAUTH_DUMMY_KEY,
           async fetch(requestInput: RequestInfo | URL, init?: RequestInit) {
+            const parsed =
+              requestInput instanceof URL
+                ? requestInput
+                : new URL(typeof requestInput === "string" ? requestInput : requestInput.url)
+            // A configured baseURL (e.g. an internal gateway) keeps its own address and credentials:
+            // the ChatGPT redirect and token only apply to OpenAI's own API.
+            if (parsed.origin !== OPENAI_API_ORIGIN) return fetch(requestInput, init)
+
             if (init?.headers) {
               if (init.headers instanceof Headers) {
                 init.headers.delete("authorization")
@@ -483,10 +504,6 @@ export async function CodexAuthPlugin(input: PluginInput, options: CodexAuthPlug
               headers.set("ChatGPT-Account-Id", authWithAccount.accountId)
             }
 
-            const parsed =
-              requestInput instanceof URL
-                ? requestInput
-                : new URL(typeof requestInput === "string" ? requestInput : requestInput.url)
             const url =
               parsed.pathname.includes("/v1/responses") || parsed.pathname.includes("/chat/completions")
                 ? new URL(codexApiEndpoint)

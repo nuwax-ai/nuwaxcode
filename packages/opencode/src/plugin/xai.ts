@@ -9,6 +9,17 @@ import { InstallationVersion } from "@opencode-ai/core/installation/version"
 const CLIENT_ID = "b1a00492-073a-47ea-816f-4c329264a828"
 const AUTHORIZE_URL = "https://auth.x.ai/oauth2/authorize"
 const TOKEN_URL = "https://auth.x.ai/oauth2/token"
+const XAI_API_ORIGIN = "https://api.x.ai"
+
+function isCustomBaseURL(provider?: { options?: Record<string, unknown> }) {
+  const value = provider?.options?.baseURL
+  if (typeof value !== "string" || !value) return false
+  try {
+    return new URL(value).origin !== XAI_API_ORIGIN
+  } catch {
+    return true
+  }
+}
 // RFC 8628 device authorization grant. Confirmed exposed by xAI's
 // /.well-known/openid-configuration as `device_authorization_endpoint`
 // with the matching `urn:ietf:params:oauth:grant-type:device_code` grant
@@ -567,9 +578,9 @@ export async function XaiAuthPlugin(input: PluginInput, options: XaiAuthPluginOp
   return {
     auth: {
       provider: "xai",
-      async loader(getAuth) {
+      async loader(getAuth, provider) {
         const auth = await getAuth()
-        if (auth.type !== "oauth") return {}
+        if (auth.type !== "oauth" || isCustomBaseURL(provider)) return {}
 
         // Single-flight refresh: collapse concurrent fetches from this loaded
         // provider onto one HTTP call so we don't replay a rotating refresh_token.

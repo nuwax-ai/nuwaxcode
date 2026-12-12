@@ -7,6 +7,7 @@ import type {
   SessionNotification,
   ResumeSessionResponse,
   SessionConfigOption,
+  SessionConfigSelectGroup,
   SessionConfigSelectOption,
   SetSessionConfigOptionResponse,
 } from "@agentclientprotocol/sdk"
@@ -1297,6 +1298,151 @@ describe("ACP service sessions", () => {
     expect((prompts[0] as { model?: unknown }).model).toBeUndefined()
     expect(error.code).toBe(-32603)
     expect(error.message).toContain("没有可用的模型")
+  })
+
+  it("compact slash command fails with provider-unavailable message when no providers exist", async () => {
+    const summarizes: unknown[] = []
+    const service = ACPService.make({
+      sdk: {
+        config: {
+          providers: () => Promise.resolve({ data: { providers: [], default: {} } }),
+          get: () => Promise.resolve({ data: {} }),
+        },
+        app: {
+          agents: () => Promise.resolve({ data: [{ name: "build", mode: "primary", permission: [], options: {} }] }),
+          skills: () => Promise.resolve({ data: [] }),
+        },
+        command: {
+          list: () => Promise.resolve({ data: [] }),
+        },
+        session: {
+          create: () => Promise.resolve({ data: { id: "ses_empty_compact" } }),
+          list: () => Promise.resolve({ data: [] }),
+          summarize: (input: unknown) => {
+            summarizes.push(input)
+            return Promise.resolve({ data: true })
+          },
+        },
+        mcp: {
+          add: () => Promise.resolve({ data: {} }),
+        },
+      } as unknown as OpencodeClient,
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    const session = await Effect.runPromise(service.newSession({ cwd: "/workspace", mcpServers: [] }))
+    const error = await Effect.runPromise(
+      service
+        .prompt({ sessionId: session.sessionId, prompt: [{ type: "text", text: "/compact" }] })
+        .pipe(Effect.mapError(ACPError.toRequestError), Effect.flip),
+    )
+
+    expect(summarizes).toEqual([])
+    expect(error.code).toBe(-32603)
+    expect(error.message).toContain("没有可用的模型")
+  })
+
+  // A login stored for another provider (e.g. OpenCode Zen) must not become the default while
+  // config declares which provider to use, matching Provider.defaultModel() on the server.
+  it("default model ignores stored-login providers when config declares providers", async () => {
+    const zenID = ProviderV2.ID.make("opencode")
+    const intranetID = ProviderV2.ID.make("intranet")
+    const zenModel = { ...provider.models[modelID]!, id: ModelV2.ID.make("big-pickle"), providerID: zenID }
+    const intranetModel = { ...provider.models[modelID]!, providerID: intranetID }
+    const service = ACPService.make({
+      sdk: {
+        config: {
+          providers: () =>
+            Promise.resolve({
+              data: {
+                providers: [
+                  { ...provider, id: zenID, name: "OpenCode Zen", models: { "big-pickle": zenModel } },
+                  { ...provider, id: intranetID, name: "Intranet", models: { [modelID]: intranetModel } },
+                ],
+                default: {},
+              },
+            }),
+          get: () => Promise.resolve({ data: { provider: { intranet: { name: "Intranet" } } } }),
+        },
+        app: {
+          agents: () => Promise.resolve({ data: [{ name: "build", mode: "primary", permission: [], options: {} }] }),
+          skills: () => Promise.resolve({ data: [] }),
+        },
+        command: {
+          list: () => Promise.resolve({ data: [] }),
+        },
+        session: {
+          create: () => Promise.resolve({ data: { id: "ses_declared" } }),
+          list: () => Promise.resolve({ data: [] }),
+        },
+        mcp: {
+          add: () => Promise.resolve({ data: {} }),
+        },
+      } as unknown as OpencodeClient,
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    const session = await Effect.runPromise(service.newSession({ cwd: "/workspace", mcpServers: [] }))
+    const models = session.configOptions?.find((option) => option.id === "model")
+
+    const values = (options: readonly (SessionConfigSelectGroup | SessionConfigSelectOption)[]) =>
+      options.flatMap((option) => ("value" in option ? [option.value] : option.options.map((item) => item.value)))
+    expect(models && "currentValue" in models ? models.currentValue : undefined).toBe(`intranet/${modelID}`)
+    expect(models && "options" in models ? values(models.options) : []).toContain("opencode/big-pickle")
+  })
+
+  it("declared providers without models leave the default unset instead of picking another provider", async () => {
+    const creates: unknown[] = []
+    const service = ACPService.make({
+      sdk: {
+        config: {
+          providers: () => Promise.resolve({ data: { providers: [provider], default: {} } }),
+          get: () => Promise.resolve({ data: { provider: { intranet: { name: "Intranet" } } } }),
+        },
+        app: {
+          agents: () => Promise.resolve({ data: [{ name: "build", mode: "primary", permission: [], options: {} }] }),
+          skills: () => Promise.resolve({ data: [] }),
+        },
+        command: {
+          list: () => Promise.resolve({ data: [] }),
+        },
+        session: {
+          create: (input: unknown) => {
+            creates.push(input)
+            return Promise.resolve({ data: { id: "ses_declared_empty" } })
+          },
+          list: () => Promise.resolve({ data: [] }),
+        },
+        mcp: {
+          add: () => Promise.resolve({ data: {} }),
+        },
+      } as unknown as OpencodeClient,
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    const session = await Effect.runPromise(service.newSession({ cwd: "/workspace", mcpServers: [] }))
+    const models = session.configOptions?.find((option) => option.id === "model")
+
+    expect(models && "currentValue" in models ? models.currentValue : undefined).toBe("unknown/unknown")
+    expect((creates[0] as { model?: unknown }).model).toBeUndefined()
   })
 })
 

@@ -121,9 +121,15 @@ export const layer = Layer.effect(
     const provider = yield* Provider.Service
     const session = yield* Session.Service
 
+    // Read on every use: syncing sends session content off-machine, and the config can change
+    // after the instance started (e.g. sessions shared before sharing was disabled).
+    const sharingDisabled = Effect.fnUntraced(function* () {
+      return disabled || (yield* cfg.get()).share === "disabled"
+    })
+
     function sync(sessionID: SessionID, data: Data[]) {
       return Effect.gen(function* () {
-        if (disabled) return
+        if (yield* sharingDisabled()) return
         const share = yield* getCached(sessionID)
         if (!share) return
 
@@ -161,7 +167,7 @@ export const layer = Layer.effect(
           ),
         )
 
-        if (disabled) return cache
+        if (yield* sharingDisabled()) return cache
 
         const watch = <D extends EventV2.Definition>(
           def: D,
@@ -245,7 +251,7 @@ export const layer = Layer.effect(
     })
 
     const flush = Effect.fn("ShareNext.flush")(function* (sessionID: SessionID) {
-      if (disabled) return
+      if (yield* sharingDisabled()) return
       const s = yield* InstanceState.get(state)
       const queued = s.queue.get(sessionID)
       if (!queued) return
@@ -299,7 +305,7 @@ export const layer = Layer.effect(
     })
 
     const init = Effect.fn("ShareNext.init")(function* () {
-      if (disabled) return
+      if (yield* sharingDisabled()) return
       yield* InstanceState.get(state)
     })
 
@@ -308,7 +314,7 @@ export const layer = Layer.effect(
     })
 
     const create = Effect.fn("ShareNext.create")(function* (sessionID: SessionID) {
-      if (disabled) return { id: "", url: "", secret: "" }
+      if (yield* sharingDisabled()) return { id: "", url: "", secret: "" }
       yield* Effect.logInfo("creating share", { sessionID: sessionID })
       const req = yield* request()
       const result = yield* HttpClientRequest.post(`${req.baseUrl}${req.api.create}`).pipe(
@@ -336,7 +342,7 @@ export const layer = Layer.effect(
     })
 
     const remove = Effect.fn("ShareNext.remove")(function* (sessionID: SessionID) {
-      if (disabled) return
+      if (yield* sharingDisabled()) return
       yield* Effect.logInfo("removing share", { sessionID: sessionID })
       const s = yield* InstanceState.get(state)
       const share = yield* getCached(sessionID)

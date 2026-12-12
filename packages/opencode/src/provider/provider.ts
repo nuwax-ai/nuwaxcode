@@ -228,11 +228,12 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
     opencode: Effect.fnUntraced(function* (input: Info) {
       const env = yield* dep.env()
       const configured = (yield* dep.config()).provider?.["opencode"]
-      const hasKey = iife(() => {
-        if (input.env.some((item) => env[item])) return true
-        return false
-      })
-      const ok = hasKey || Boolean(yield* dep.auth(input.id)) || Boolean(configured?.options?.apiKey)
+      const hasAuth = Boolean(yield* dep.auth(input.id))
+      // Keyless or OPENCODE_API_KEY-only use must not autoload opencode.ai (nuwaxcode reuses OPENCODE_API_KEY for openai-compatible).
+      if (!hasAuth && !configured) return { autoload: false }
+
+      const hasKey = input.env.some((item) => env[item])
+      const ok = hasKey || hasAuth || Boolean(configured?.options?.apiKey)
 
       if (!ok) {
         for (const [key, value] of Object.entries(input.models)) {
@@ -242,8 +243,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
       }
 
       return {
-        // Keyless use would send prompts to opencode.ai, so load it only when configured on purpose.
-        autoload: ok || Boolean(configured),
+        autoload: true,
         options: ok ? {} : { apiKey: "public" },
       }
     }),
@@ -1171,6 +1171,9 @@ export class InitError extends Schema.TaggedErrorClass<InitError>()("ProviderIni
   }
 }
 
+export const NO_PROVIDERS_MESSAGE =
+  "没有可用的模型：尚未配置任何模型提供方。请在 opencode.json 的 provider 中配置模型与 baseURL、apiKey，或通过环境变量提供已有提供方的凭据。"
+
 export class NoProvidersError extends Schema.TaggedErrorClass<NoProvidersError>()("ProviderNoProvidersError", {
   message: Schema.String,
 }) {
@@ -1430,20 +1433,24 @@ export const layer = Layer.effect(
           return true
         }
 
+        // Model hooks reach each vendor's API for stored logins, so the provider filter applies first.
         for (const hook of plugins) {
           const p = hook.provider
           const models = p?.models
           if (!p || !models) continue
 
           const providerID = ProviderV2.ID.make(p.id)
-          if (disabled.has(providerID)) continue
+          if (!isProviderAllowed(providerID)) continue
 
           const provider = database[providerID]
           if (!provider) continue
           const pluginAuth = yield* auth.get(providerID).pipe(Effect.orDie)
 
+          const hookProvider = cfg.provider?.[providerID]?.options
+            ? { ...provider, options: mergeDeep(provider.options, cfg.provider[providerID].options) }
+            : provider
           provider.models = yield* Effect.promise(async () => {
-            const next = await models(toPublicInfo(provider), { auth: pluginAuth })
+            const next = await models(toPublicInfo(hookProvider), { auth: pluginAuth })
             return Object.fromEntries(
               Object.entries(next).map(([id, model]) => [
                 id,
@@ -1552,11 +1559,14 @@ export const layer = Layer.effect(
           database[providerID] = parsed
         }
 
+        // nuwaxcode reuses OPENCODE_API_KEY for openai-compatible; require explicit provider config for opencode.ai.
+        const explicitOnly = new Set(["opencode", "opencode-go"])
         // load env
         const envs = yield* env.all()
         for (const [id, provider] of Object.entries(database)) {
           const providerID = ProviderV2.ID.make(id)
-          if (disabled.has(providerID)) continue
+          if (!isProviderAllowed(providerID)) continue
+          if (explicitOnly.has(id) && !cfg.provider?.[id]) continue
           const apiKey = provider.env.map((item) => envs[item]).find(Boolean)
           if (!apiKey) continue
           mergeProvider(providerID, {
@@ -1569,7 +1579,7 @@ export const layer = Layer.effect(
         const auths = yield* auth.all().pipe(Effect.orDie)
         for (const [id, provider] of Object.entries(auths)) {
           const providerID = ProviderV2.ID.make(id)
-          if (disabled.has(providerID)) continue
+          if (!isProviderAllowed(providerID)) continue
           if (provider.type === "api") {
             mergeProvider(providerID, {
               source: "api",
@@ -1582,7 +1592,7 @@ export const layer = Layer.effect(
         for (const plugin of plugins) {
           if (!plugin.auth) continue
           const providerID = ProviderV2.ID.make(plugin.auth.provider)
-          if (disabled.has(providerID)) continue
+          if (!isProviderAllowed(providerID)) continue
 
           const stored = yield* auth.get(providerID).pipe(Effect.orDie)
           if (!stored) continue
@@ -1601,7 +1611,7 @@ export const layer = Layer.effect(
 
         for (const [id, fn] of Object.entries(custom(dep))) {
           const providerID = ProviderV2.ID.make(id)
-          if (disabled.has(providerID)) continue
+          if (!isProviderAllowed(providerID)) continue
           const data = database[providerID]
           if (!data) {
             continue
@@ -1995,18 +2005,19 @@ export const layer = Layer.effect(
         }),
         Effect.catch(() => Effect.succeed([] as { providerID: ProviderV2.ID; modelID: ModelV2.ID }[])),
       )
+      const declared = Object.keys(cfg.provider ?? {})
+      const allowed = (provider: Info) => declared.length === 0 || declared.includes(provider.id)
       for (const entry of recent) {
         const provider = s.providers[entry.providerID]
-        if (!provider) continue
+        if (!provider || !allowed(provider)) continue
         if (!provider.models[entry.modelID]) continue
         return { providerID: entry.providerID, modelID: entry.modelID }
       }
 
-      const provider = Object.values(s.providers).find((p) => !cfg.provider || Object.keys(cfg.provider).includes(p.id))
+      const provider = Object.values(s.providers).find(allowed)
       if (!provider)
         return yield* new NoProvidersError({
-          message:
-            "没有可用的模型：尚未配置任何模型提供方。请在 opencode.json 的 provider 中配置模型与 baseURL、apiKey，或通过环境变量提供已有提供方的凭据。",
+          message: NO_PROVIDERS_MESSAGE,
         })
       const [model] = sort(Object.values(provider.models))
       if (!model)

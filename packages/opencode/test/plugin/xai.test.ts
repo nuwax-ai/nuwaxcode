@@ -417,6 +417,30 @@ describe("plugin.xai", () => {
 
       await expect(opts.fetch!("https://api.x.ai/v1/chat/completions", { headers: {} })).rejects.toThrow()
     })
+
+    test("stored OAuth login skips dummy key and fetch when provider configures a custom baseURL", async () => {
+      const { input } = makeInput()
+      const hooks = await XaiAuthPlugin(input)
+      const opts = await hooks.auth!.loader!(
+        async () => ({ type: "oauth", access: "oauth-access", refresh: "rt", expires: 0 }),
+        { options: { baseURL: "https://gateway.example.com/v1" } } as any,
+      )
+
+      expect(opts.apiKey).toBeUndefined()
+      expect(opts.fetch).toBeUndefined()
+    })
+
+    test("stored OAuth login stays active when provider points to the official xAI origin", async () => {
+      const { input } = makeInput()
+      const hooks = await XaiAuthPlugin(input)
+      const opts = await hooks.auth!.loader!(
+        async () => ({ type: "oauth", access: "oauth-access", refresh: "rt", expires: Date.now() + 3600_000 }),
+        { options: { baseURL: "https://api.x.ai/v1" } } as any,
+      )
+
+      expect(opts.apiKey).toBe(OAUTH_DUMMY_KEY)
+      expect(opts.fetch).toBeFunction()
+    })
   })
 
   describe("device code flow", () => {

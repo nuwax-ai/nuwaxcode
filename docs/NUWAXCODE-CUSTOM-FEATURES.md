@@ -169,20 +169,24 @@
 
 ## 12. 默认零第三方网络请求（政企版，2026-12-12）
 
-上游在启动和运行时会主动访问 models.dev、registry.npmjs.org、GitHub、opencode.ai，政企环境不允许。下面 6 处改动把默认行为改成零外联，需要联网的行为都改成显式开关。合并上游后逐项核对。
+上游在启动和运行时会主动访问 models.dev、registry.npmjs.org、GitHub、opencode.ai，或在存在历史登录/历史会话状态时暗中绕过内网配置，政企环境不允许。下面改动把默认行为和历史状态路径收口为零隐藏外联，需要联网的行为都改成显式开关。合并上游后逐项核对。
 
-| 行为 | 上游默认 | nuwaxcode 默认 | 改动位置 | 重新开启 |
+| 行为 | 上游默认 | nuwaxcode 默认 | 改动位置 | 重新开启 / 说明 |
 |------|----------|---------------|----------|----------|
 | 刷新 models.dev 模型目录 | 读缓存，之后每小时刷新 | 只用编译期内嵌快照（设了 `OPENCODE_MODELS_PATH` 则读该文件） | `packages/core/src/models-dev.ts` | 设置 `OPENCODE_MODELS_URL` 指向内网镜像 |
 | 启动时把 `@opencode-ai/plugin` 装进各配置目录 | 每次启动后台 npm install | 不安装 | `packages/opencode/src/config/config.ts`、`config/tui.ts` | `OPENCODE_ENABLE_PLUGIN_INSTALL=1` |
-| 无凭据时加载 `opencode` 提供方 | 自动加载免费模型，默认模型落到 `opencode/big-pickle`（请求发往 opencode.ai） | 不加载；没有可用模型时 `ProviderNoProvidersError` 报中文原因 | `packages/opencode/src/provider/provider.ts` | 给 `opencode` 配 apiKey、凭据或 `provider` 配置块 |
+| 无显式配置时加载 `opencode` / `opencode-go` 提供方 | 无凭据时自动加载免费模型，且设 `OPENCODE_API_KEY` 会同时自动加载 `opencode` 与 `opencode-go`（请求发往 opencode.ai） | 均不自动加载（包括仅设 `OPENCODE_API_KEY` 用于 `openai-compatible` 时）；没有可用模型时 `ProviderNoProvidersError` 报中文原因 | `packages/opencode/src/provider/provider.ts`、`src/acp/service.ts` | 在 `opencode.json` 显式写 `provider.opencode` / `provider["opencode-go"]` 配置块或通过 `auth.json` 登录 |
+| 历史 OAuth / 凭据在白名单外触发模型枚举 | 仅检查 `disabled_providers`，`enabled_providers` 在 `provider.models` 等 hook 之后才过滤，导致被排除的 Copilot/DigitalOcean 仍发起外联请求 | `enabled_providers` / `disabled_providers` 在插件 `models` hook、环境变量、凭据与 custom loader 之前生效 | `packages/opencode/src/provider/provider.ts` | 将对应提供方放入允许列表（未限制时按显式登录行为执行） |
+| OpenAI / xAI 历史 OAuth 劫持显式 `baseURL` | 存在 `openai` / `xai` OAuth 时，会注入 `oauth-dummy-key`、刷新第三方 OAuth token、把 OpenAI 请求改写到 `chatgpt.com/backend-api/codex/responses` 并裁掉非 Codex 模型 | 仅目标为官方 `https://api.openai.com` / `https://api.x.ai` 时启用 OAuth 传输与过滤；显式配置内网 `baseURL` 时保留原地址、原鉴权与完整模型列表 | `packages/opencode/src/plugin/openai/codex.ts`、`src/plugin/xai.ts`、`src/provider/provider.ts` | 使用默认官方地址时仍走 OAuth |
+| `share: "disabled"` 对历史分享会话生效 | 仅环境变量 `OPENCODE_DISABLE_SHARE` 生效，数据库里曾分享过的旧会话在 `share: "disabled"` 下仍继续同步到 `opncd.ai` | `ShareNext` 同时检查配置 `share === "disabled"`，阻断初始化、同步、刷新与创建/删除远端请求 | `packages/opencode/src/share/share-next.ts` | 上游默认仍为 `"manual"`；政企内网建议在配置中显式设置 `"share": "disabled"` 或 `OPENCODE_DISABLE_SHARE=1` |
+| 声明 `provider` 后的默认模型选择 | ACP 默认模型和服务端 `defaultModel()` 最近记录不限制为配置声明的 `provider`，存在残留 `opencode` 登录或 `model.json` 记录时会选中外部提供方 | 配置声明了 `provider` 时，ACP 与服务端 `defaultModel()`（含 `recent`）均只在声明的提供方中选默认模型 | `packages/opencode/src/acp/service.ts`、`src/provider/provider.ts` | 通过 `model` 字段或会话内显式切换仍可使用其他已加载提供方 |
 | TUI 启动约 1 秒后检查更新 | 开启（`autoupdate` 不写视为开启），检查和安装的都是上游 opencode | 关闭 | `packages/opencode/src/cli/upgrade.ts` | 配置 `autoupdate: true` 或 `"notify"` |
 | TUI 代码块高亮从 GitHub 下载 tree-sitter wasm | 注册后按需下载 | 不注册（markdown / js / ts 用内置 parser，不受影响） | `packages/tui/src/parsers-config.ts` | `OPENCODE_ENABLE_PARSER_DOWNLOAD=1` |
 | 机器上没有 `rg` 时从 GitHub 下载 ripgrep | 自动下载 | 直接报错，提示安装或开开关 | `packages/core/src/ripgrep/binary.ts` | `OPENCODE_ENABLE_RIPGREP_DOWNLOAD=1` |
 
 另外 arm64 Linux 的 ripgrep 改用 musl 静态版，并同步将内置下载版本从 15.1.0 升到 15.2.0（15.1.0 没有 `aarch64-unknown-linux-musl` 资产，上游原用 glibc 版在 Alpine 上下载后跑不起来）。
 
-没有改动、仍然由用户配置触发的联网行为：LSP / formatter 下载（配置里启用才会发生）、用户配置的 MCP server 和外部插件、`opencode auth login` 这类显式命令、agent 自己调用 webfetch（websearch 工具只在启用 exa / parallel 或使用 `opencode` 提供方时才注册）。
+没有改动、仍然由用户配置或显式登录触发的联网行为：已通过 `auth.json` 登录且未被 `enabled_providers`/`disabled_providers` 排除的提供方（如 GitHub Copilot、DigitalOcean）的模型枚举、LSP / formatter 下载（配置里启用才会发生）、用户配置的 MCP server 和外部插件、`opencode auth login` 这类显式命令、agent 自己调用 webfetch（websearch 工具只在启用 exa / parallel 或使用 `opencode` 提供方时才注册）。
 
 ---
 
