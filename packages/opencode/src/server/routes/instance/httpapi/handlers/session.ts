@@ -232,10 +232,20 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
 
     const abort = Effect.fn("SessionHttpApi.abort")(function* (ctx: { params: { sessionID: SessionID } }) {
       const req = yield* HttpServerRequest.HttpServerRequest
-      const closeSeqRaw = req.headers["x-opencode-mcp-close-seq"]
-      const closeSeq = closeSeqRaw !== undefined ? Number(closeSeqRaw) : NaN
-      if (Number.isSafeInteger(closeSeq) && closeSeq >= 0) {
-        yield* mcp.invalidateSession(ctx.params.sessionID, closeSeq)
+      if (req.headers["x-opencode-mcp-close"] === "1") {
+        yield* mcp.invalidateSession(ctx.params.sessionID, { kind: "server" })
+      } else {
+        const closeSeqRaw = req.headers["x-opencode-mcp-close-seq"]
+        const closeSeq = closeSeqRaw !== undefined ? Number(closeSeqRaw) : NaN
+        if (Number.isSafeInteger(closeSeq) && closeSeq >= 0) {
+          const epochRaw = req.headers["x-opencode-mcp-epoch"]
+          const epoch = typeof epochRaw === "string" && epochRaw !== "" ? epochRaw : undefined
+          if (epoch !== undefined) {
+            yield* mcp.invalidateSession(ctx.params.sessionID, { kind: "server", epoch, closeSeq })
+          } else {
+            yield* mcp.invalidateSession(ctx.params.sessionID, { kind: "legacy", closeSeq })
+          }
+        }
       }
       yield* promptSvc.cancel(ctx.params.sessionID)
       return true

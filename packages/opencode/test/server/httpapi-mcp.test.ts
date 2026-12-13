@@ -331,11 +331,17 @@ describe("mcp HttpApi", () => {
           (spy) => Effect.sync(() => spy.mockRestore()),
         )
 
+        // Obtain server epoch from initial response
+        const probe = yield* request(handler, McpPaths.status, tmp.directory)
+        const epoch = probe.headers.get("x-opencode-mcp-epoch")!
+        expect(epoch).toBeTruthy()
+
         // Connection B started later (seq=1005) and arrives first with intranet MCP URL
         const newerConnB = yield* request(handler, McpPaths.status, tmp.directory, {
           method: "POST",
           headers: {
             "content-type": "application/json",
+            "x-opencode-mcp-epoch": epoch,
             "x-opencode-mcp-client": "acp-conn-b",
             "x-opencode-mcp-seq": "1005",
             "x-opencode-mcp-session": "ses_shared",
@@ -359,6 +365,7 @@ describe("mcp HttpApi", () => {
           method: "POST",
           headers: {
             "content-type": "application/json",
+            "x-opencode-mcp-epoch": epoch,
             "x-opencode-mcp-client": "acp-conn-a",
             "x-opencode-mcp-seq": "1002",
             "x-opencode-mcp-session": "ses_shared",
@@ -382,6 +389,7 @@ describe("mcp HttpApi", () => {
           method: "POST",
           headers: {
             "content-type": "application/json",
+            "x-opencode-mcp-epoch": epoch,
             "x-opencode-mcp-client": "acp-conn-a",
             "x-opencode-mcp-seq": "1005",
             "x-opencode-mcp-session": "ses_shared",
@@ -427,10 +435,16 @@ describe("mcp HttpApi", () => {
           (spy) => Effect.sync(() => spy.mockRestore()),
         )
 
-        // Session is closed via abort with close-seq watermark 2005
+        // Obtain server epoch
+        const probe = yield* request(handler, McpPaths.status, tmp.directory)
+        const epoch = probe.headers.get("x-opencode-mcp-epoch")!
+        expect(epoch).toBeTruthy()
+
+        // Session is closed via abort with explicit server-epoch close-seq watermark 2005
         const aborted = yield* request(handler, "/session/ses_closed_mcp/abort", tmp.directory, {
           method: "POST",
           headers: {
+            "x-opencode-mcp-epoch": epoch,
             "x-opencode-mcp-close-seq": "2005",
           },
         })
@@ -441,6 +455,7 @@ describe("mcp HttpApi", () => {
           method: "POST",
           headers: {
             "content-type": "application/json",
+            "x-opencode-mcp-epoch": epoch,
             "x-opencode-mcp-client": "acp-conn-a",
             "x-opencode-mcp-seq": "2001",
             "x-opencode-mcp-session": "ses_closed_mcp",
@@ -462,11 +477,12 @@ describe("mcp HttpApi", () => {
         const missing = yield* request(handler, "/mcp/corp-mcp/connect", tmp.directory, { method: "POST" })
         expect(missing.status).toBe(404)
 
-        // A fresh session reopen AFTER close (seq=2006 >= 2005) is accepted cleanly
+        // A fresh session reopen AFTER close (seq=2006 > 2005) is accepted cleanly
         const reopened = yield* request(handler, McpPaths.status, tmp.directory, {
           method: "POST",
           headers: {
             "content-type": "application/json",
+            "x-opencode-mcp-epoch": epoch,
             "x-opencode-mcp-client": "acp-conn-a",
             "x-opencode-mcp-seq": "2006",
             "x-opencode-mcp-session": "ses_closed_mcp",
@@ -482,6 +498,241 @@ describe("mcp HttpApi", () => {
           }),
         })
         expect(reopened.status).toBe(200)
+        expect(urls.some((u) => u.startsWith("http://127.0.0.1:18432/mcp"))).toBe(true)
+      }),
+    { config: { mcp: {} } },
+  )
+
+  it.instance(
+    "orders cross-client POST /mcp using server-minted epoch/seq headers immune to client clock skew and allows mixed-version legacy small-seq clients",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* TestInstance
+        const handler = HttpApiApp.webHandler()
+        const urls: string[] = []
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+              const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+              urls.push(url)
+              return new Response("mock-stop", { status: 500 })
+            }) as typeof fetch),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        )
+
+        // Client A (e.g. host clock +60s fast) starts first and obtains server-minted epoch/seq
+        const resA = yield* request(handler, McpPaths.status, tmp.directory)
+        const epochA = resA.headers.get("x-opencode-mcp-epoch")
+        const seqA = resA.headers.get("x-opencode-mcp-seq")
+        expect(epochA).toBeTruthy()
+        expect(Number(seqA)).toBeGreaterThan(0)
+
+        // Client B (normal host clock) starts second and obtains strictly larger server-minted seq
+        const resB = yield* request(handler, McpPaths.status, tmp.directory)
+        const epochB = resB.headers.get("x-opencode-mcp-epoch")
+        const seqB = resB.headers.get("x-opencode-mcp-seq")
+        expect(epochB).toBe(epochA)
+        expect(Number(seqB)).toBeGreaterThan(Number(seqA))
+
+        // Client B registers intranet MCP first
+        const regB = yield* request(handler, McpPaths.status, tmp.directory, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-opencode-mcp-epoch": epochB!,
+            "x-opencode-mcp-seq": seqB!,
+            "x-opencode-mcp-session": "ses_skew",
+          },
+          body: JSON.stringify({
+            name: "corp-mcp",
+            config: { type: "remote", url: "http://127.0.0.1:18432/mcp", enabled: true, oauth: false },
+          }),
+        })
+        expect(regB.status).toBe(200)
+        expect(urls.some((u) => u.startsWith("http://127.0.0.1:18432/mcp"))).toBe(true)
+
+        // Delayed Client A arrives later with public MCP: rejected by server-minted seqA < seqB
+        urls.length = 0
+        const regA = yield* request(handler, McpPaths.status, tmp.directory, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-opencode-mcp-epoch": epochA!,
+            "x-opencode-mcp-seq": seqA!,
+            "x-opencode-mcp-session": "ses_skew",
+          },
+          body: JSON.stringify({
+            name: "corp-mcp",
+            config: { type: "remote", url: "https://public.mcp.example/mcp", enabled: true, oauth: false },
+          }),
+        })
+        expect(regA.status).toBe(200)
+        expect(urls.some((u) => u.includes("public.mcp.example"))).toBe(false)
+
+        // Delayed legacy client (no epoch, small seq=1) arriving AFTER server-epoch intranet registration
+        // must be rejected with 409 Conflict (never overwrite intranet config and never silently return 200)
+        urls.length = 0
+        const legacyUpdate = yield* request(handler, McpPaths.status, tmp.directory, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-opencode-mcp-client": "legacy-old-client",
+            "x-opencode-mcp-seq": "1",
+          },
+          body: JSON.stringify({
+            name: "corp-mcp",
+            config: { type: "remote", url: "https://public.mcp.example/mcp", enabled: true, oauth: false },
+          }),
+        })
+        expect(legacyUpdate.status).toBe(409)
+        expect(urls.some((u) => u.includes("public.mcp.example"))).toBe(false)
+
+        // Reconnect must still hit the server-epoch client's intranet URL (18432), never public
+        urls.length = 0
+        const reconnected = yield* request(handler, "/mcp/corp-mcp/connect", tmp.directory, { method: "POST" })
+        expect(reconnected.status).toBe(200)
+        expect(urls.some((u) => u.startsWith("http://127.0.0.1:18432/mcp"))).toBe(true)
+        expect(urls.some((u) => u.includes("public.mcp.example"))).toBe(false)
+
+        // Server-minted close watermark via x-opencode-mcp-close=1 rejects BOTH delayed server-epoch
+        // AND delayed legacy (un-epoched) POST /mcp requests
+        const resC = yield* request(handler, McpPaths.status, tmp.directory)
+        const seqC = resC.headers.get("x-opencode-mcp-seq")!
+        const closed = yield* request(handler, "/session/ses_server_close/abort", tmp.directory, {
+          method: "POST",
+          headers: { "x-opencode-mcp-close": "1" },
+        })
+        expect(closed.status).toBe(200)
+
+        urls.length = 0
+        const delayedAfterClose = yield* request(handler, McpPaths.status, tmp.directory, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-opencode-mcp-epoch": epochA!,
+            "x-opencode-mcp-seq": seqC,
+            "x-opencode-mcp-session": "ses_server_close",
+          },
+          body: JSON.stringify({
+            name: "closed-server-mcp",
+            config: { type: "remote", url: "https://public.mcp.example/mcp", enabled: true, oauth: false },
+          }),
+        })
+        expect(delayedAfterClose.status).toBe(200)
+        expect(urls.some((u) => u.includes("public.mcp.example"))).toBe(false)
+
+        const delayedLegacyAfterClose = yield* request(handler, McpPaths.status, tmp.directory, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-opencode-mcp-client": "legacy-old-client",
+            "x-opencode-mcp-seq": "2",
+            "x-opencode-mcp-session": "ses_server_close",
+          },
+          body: JSON.stringify({
+            name: "closed-server-mcp",
+            config: { type: "remote", url: "https://public.mcp.example/mcp", enabled: true, oauth: false },
+          }),
+        })
+        expect(delayedLegacyAfterClose.status).toBe(409)
+        expect(urls.some((u) => u.includes("public.mcp.example"))).toBe(false)
+
+        const missing = yield* request(handler, "/mcp/closed-server-mcp/connect", tmp.directory, { method: "POST" })
+        expect(missing.status).toBe(404)
+
+        // Mismatched/stale server epoch returns 409 Conflict with fresh server epoch/seq headers
+        urls.length = 0
+        const staleEpochRes = yield* request(handler, McpPaths.status, tmp.directory, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-opencode-mcp-epoch": "dead-old-epoch",
+            "x-opencode-mcp-seq": "1",
+            "x-opencode-mcp-session": "ses_restarted",
+          },
+          body: JSON.stringify({
+            name: "restarted-mcp",
+            config: { type: "remote", url: "http://127.0.0.1:18432/mcp", enabled: true, oauth: false },
+          }),
+        })
+        expect(staleEpochRes.status).toBe(409)
+        expect(staleEpochRes.headers.get("x-opencode-mcp-epoch")).toBe(epochA)
+        expect(Number(staleEpochRes.headers.get("x-opencode-mcp-seq"))).toBeGreaterThan(0)
+      }),
+    { config: { mcp: {} } },
+  )
+
+  it.instance(
+    "legacy wall-clock close-seq does not block subsequent new server-epoch resume from registering intranet MCP",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* TestInstance
+        const handler = HttpApiApp.webHandler()
+        const urls: string[] = []
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+              const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+              urls.push(url)
+              return new Response("mock-stop", { status: 500 })
+            }) as typeof fetch),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        )
+
+        // Legacy client closes ses_mixed_close using a microsecond wall-clock seq (no epoch)
+        const legacyClose = yield* request(handler, "/session/ses_mixed_close/abort", tmp.directory, {
+          method: "POST",
+          headers: {
+            "x-opencode-mcp-close-seq": "1797000000000005",
+          },
+        })
+        expect(legacyClose.status).toBe(200)
+
+        // Delayed legacy POST /mcp from before that close (seq < 1797000000000005) is still blocked
+        const delayedLegacy = yield* request(handler, McpPaths.status, tmp.directory, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-opencode-mcp-client": "legacy-wallclock-client",
+            "x-opencode-mcp-seq": "1797000000000001",
+            "x-opencode-mcp-session": "ses_mixed_close",
+          },
+          body: JSON.stringify({
+            name: "corp-mcp",
+            config: { type: "remote", url: "https://public.mcp.example/mcp", enabled: true, oauth: false },
+          }),
+        })
+        expect(delayedLegacy.status).toBe(200)
+        expect(urls.some((u) => u.includes("public.mcp.example"))).toBe(false)
+
+        // New server-epoch client resumes ses_mixed_close AFTER legacy close with fresh small server seq
+        const fresh = yield* request(handler, McpPaths.status, tmp.directory)
+        const epoch = fresh.headers.get("x-opencode-mcp-epoch")!
+        const freshSeq = fresh.headers.get("x-opencode-mcp-seq")!
+        expect(Number(freshSeq)).toBeLessThan(1_000_000)
+
+        const resumed = yield* request(handler, McpPaths.status, tmp.directory, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-opencode-mcp-epoch": epoch,
+            "x-opencode-mcp-seq": freshSeq,
+            "x-opencode-mcp-session": "ses_mixed_close",
+          },
+          body: JSON.stringify({
+            name: "corp-mcp",
+            config: { type: "remote", url: "http://127.0.0.1:18432/mcp", enabled: true, oauth: false },
+          }),
+        })
+        expect(resumed.status).toBe(200)
+        expect(urls.some((u) => u.startsWith("http://127.0.0.1:18432/mcp"))).toBe(true)
+
+        // Reconnect must hit the new intranet URL
+        urls.length = 0
+        const reconnected = yield* request(handler, "/mcp/corp-mcp/connect", tmp.directory, { method: "POST" })
+        expect(reconnected.status).toBe(200)
         expect(urls.some((u) => u.startsWith("http://127.0.0.1:18432/mcp"))).toBe(true)
       }),
     { config: { mcp: {} } },

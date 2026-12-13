@@ -135,12 +135,36 @@ interface State {
   defs: Record<string, MCPToolDef[]>
 }
 
-export type AddVersion = {
-  readonly seq: number
-  readonly sessionId?: string
-}
+export type AddVersion =
+  | {
+      readonly kind: "server"
+      readonly epoch: string
+      readonly seq: number
+      readonly sessionId?: string
+    }
+  | {
+      readonly kind: "legacy"
+      readonly clientId: string
+      readonly seq: number
+      readonly sessionId?: string
+    }
+
+export type InvalidateVersion =
+  | {
+      readonly kind: "server"
+      readonly epoch?: string
+      readonly closeSeq?: number
+    }
+  | {
+      readonly kind: "legacy"
+      readonly closeSeq: number
+    }
+
+export type AddRejection = "epoch_mismatch" | "legacy_unorderable"
 
 export interface Interface {
+  readonly epoch: string
+  readonly nextSeq: () => number
   readonly status: () => Effect.Effect<Record<string, Status>>
   readonly clients: () => Effect.Effect<Record<string, MCPClient>>
   readonly tools: () => Effect.Effect<Record<string, Tool>>
@@ -150,8 +174,8 @@ export interface Interface {
     name: string,
     mcp: ConfigMCPV1.Info,
     version?: AddVersion,
-  ) => Effect.Effect<{ status: Record<string, Status> | Status }>
-  readonly invalidateSession: (sessionId: string, closeSeq: number) => Effect.Effect<void>
+  ) => Effect.Effect<{ status: Record<string, Status> | Status; rejected?: AddRejection }>
+  readonly invalidateSession: (sessionId: string, version?: InvalidateVersion) => Effect.Effect<void>
   readonly connect: (name: string) => Effect.Effect<void, NotFoundError>
   readonly disconnect: (name: string) => Effect.Effect<void, NotFoundError>
   readonly getPrompt: (
@@ -185,8 +209,16 @@ export const layer = Layer.effect(
     const auth = yield* McpAuth.Service
     const events = yield* EventV2Bridge.Service
     const mcpLocks = KeyedMutex.makeUnsafe<string>()
+    const epoch = crypto.randomUUID()
+    let serverSeq = 0
+    const nextSeq = () => ++serverSeq
     const addVersions = new Map<string, number>()
+    const serverEpochKeys = new Set<string>()
+    const serverClosedSessions = new Set<string>()
+    const serverClosedDirs = new Set<string>()
+    const legacyClientVersions = new Map<string, Map<string, number>>()
     const closedSessionSeqs = new Map<string, number>()
+    const legacyClosedSessionSeqs = new Map<string, number>()
 
     type Transport = StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport
 
@@ -572,28 +604,73 @@ export const layer = Layer.effect(
       return yield* storeClient(s, name, result.mcpClient, result.defs!, mcp.timeout)
     })
 
+    const checkVersionRejection = (
+      directory: string,
+      key: string,
+      sessionKey: string | undefined,
+      version: AddVersion,
+    ): AddRejection | undefined => {
+      if (version.kind === "server") {
+        return version.epoch !== epoch ? "epoch_mismatch" : undefined
+      }
+      if (serverEpochKeys.has(key)) return "legacy_unorderable"
+      if (sessionKey && serverClosedSessions.has(sessionKey)) return "legacy_unorderable"
+      if (!sessionKey && serverClosedDirs.has(directory)) return "legacy_unorderable"
+      return undefined
+    }
+
     const isStaleVersion = (
       key: string,
       sessionKey: string | undefined,
       version: AddVersion,
       rejectEqual: boolean,
     ) => {
-      const latestSeq = addVersions.get(key)
-      if (latestSeq !== undefined && (rejectEqual ? version.seq <= latestSeq : version.seq < latestSeq)) return true
-      if (sessionKey) {
-        const closedSeq = closedSessionSeqs.get(sessionKey)
-        if (closedSeq !== undefined && version.seq <= closedSeq) return true
+      if (version.kind === "server") {
+        const latestSeq = addVersions.get(key)
+        if (latestSeq !== undefined && (rejectEqual ? version.seq <= latestSeq : version.seq < latestSeq)) return true
+        if (sessionKey) {
+          const closedSeq = closedSessionSeqs.get(sessionKey)
+          if (closedSeq !== undefined && version.seq <= closedSeq) return true
+        }
+        return false
       }
+      if (sessionKey) {
+        const legacyClosed = legacyClosedSessionSeqs.get(sessionKey)
+        if (legacyClosed !== undefined && version.seq <= legacyClosed) return true
+      }
+      const clientSeq = legacyClientVersions.get(key)?.get(version.clientId)
+      if (clientSeq !== undefined && (rejectEqual ? version.seq <= clientSeq : version.seq < clientSeq)) return true
       return false
     }
 
-    const invalidateSession = Effect.fn("MCP.invalidateSession")(function* (sessionId: string, closeSeq: number) {
+    const invalidateSession = Effect.fn("MCP.invalidateSession")(function* (
+      sessionId: string,
+      version?: InvalidateVersion,
+    ) {
       const directory = yield* InstanceState.directory
       const sessionKey = `${directory}\u0000${sessionId}`
-      const current = closedSessionSeqs.get(sessionKey)
-      if (current === undefined || closeSeq > current) {
-        closedSessionSeqs.set(sessionKey, closeSeq)
+      if (version?.kind === "legacy") {
+        const currentLegacy = legacyClosedSessionSeqs.get(sessionKey)
+        if (currentLegacy === undefined || version.closeSeq > currentLegacy) {
+          legacyClosedSessionSeqs.set(sessionKey, version.closeSeq)
+        }
+        // Also close the session in the server-epoch domain using a fresh server-minted seq
+        // without copying legacy wall-clock coordinates into closedSessionSeqs.
+        const serverCloseSeq = nextSeq()
+        const currentServer = closedSessionSeqs.get(sessionKey)
+        if (currentServer === undefined || serverCloseSeq > currentServer) {
+          closedSessionSeqs.set(sessionKey, serverCloseSeq)
+        }
+        return
       }
+      if (version?.epoch !== undefined && version.epoch !== epoch) return
+      const effectiveSeq = version?.closeSeq !== undefined ? version.closeSeq : nextSeq()
+      const current = closedSessionSeqs.get(sessionKey)
+      if (current === undefined || effectiveSeq > current) {
+        closedSessionSeqs.set(sessionKey, effectiveSeq)
+      }
+      serverClosedSessions.add(sessionKey)
+      serverClosedDirs.add(directory)
     })
 
     const add = Effect.fn("MCP.add")(function* (name: string, mcp: ConfigMCPV1.Info, version?: AddVersion) {
@@ -601,24 +678,54 @@ export const layer = Layer.effect(
       const key = `${directory}\u0000${name}`
       const sessionKey = version?.sessionId ? `${directory}\u0000${version.sessionId}` : undefined
       if (version) {
+        const rejected = checkVersionRejection(directory, key, sessionKey, version)
+        if (rejected) {
+          const s = yield* InstanceState.get(state)
+          return { status: s.status, rejected }
+        }
         if (isStaleVersion(key, sessionKey, version, true)) {
           const s = yield* InstanceState.get(state)
           return { status: s.status }
         }
-        addVersions.set(key, version.seq)
-      } else if (addVersions.has(key)) {
-        addVersions.set(key, addVersions.get(key)! + 1)
+        if (version.kind === "server") {
+          addVersions.set(key, version.seq)
+          serverEpochKeys.add(key)
+        } else {
+          let clients = legacyClientVersions.get(key)
+          if (!clients) {
+            clients = new Map()
+            legacyClientVersions.set(key, clients)
+          }
+          clients.set(version.clientId, version.seq)
+          addVersions.set(key, Math.max(addVersions.get(key) ?? 0, nextSeq()))
+        }
+      } else {
+        addVersions.set(key, Math.max(addVersions.get(key) ?? 0, nextSeq()))
       }
       return yield* mcpLocks.withLock(key)(
         Effect.gen(function* () {
           const s = yield* InstanceState.get(state)
-          if (version && isStaleVersion(key, sessionKey, version, false)) {
-            return { status: s.status }
+          if (version) {
+            const rejected = checkVersionRejection(directory, key, sessionKey, version)
+            if (rejected) {
+              return { status: s.status, rejected }
+            }
+            if (isStaleVersion(key, sessionKey, version, false)) {
+              return { status: s.status }
+            }
           }
           const prevConfig = s.config[name]
           s.config[name] = mcp
           yield* createAndStore(name, mcp)
-          if (version && sessionKey && (closedSessionSeqs.get(sessionKey) ?? -1) >= version.seq) {
+          const closedDuringConnect =
+            version &&
+            ((version.kind === "server" && sessionKey && (closedSessionSeqs.get(sessionKey) ?? -1) >= version.seq) ||
+              (version.kind === "legacy" &&
+                ((sessionKey &&
+                  ((legacyClosedSessionSeqs.get(sessionKey) ?? -1) >= version.seq ||
+                    serverClosedSessions.has(sessionKey))) ||
+                  (!sessionKey && serverClosedDirs.has(directory)))))
+          if (closedDuringConnect) {
             yield* closeClient(s, name)
             delete s.clients[name]
             if (prevConfig !== undefined) {
@@ -953,6 +1060,8 @@ export const layer = Layer.effect(
     })
 
     return Service.of({
+      epoch,
+      nextSeq,
       status,
       clients,
       tools,

@@ -3118,6 +3118,8 @@ describe("ACP service sessions", () => {
       configuredProviders: [providerID],
     }
 
+    let serverSeq = 0
+    const serverEpoch = "srv-epoch-test"
     const makeConn = () =>
       ACPService.make({
         directory: {
@@ -3127,8 +3129,26 @@ describe("ACP service sessions", () => {
         },
         sdk: {
           session: {
-            create: () => Promise.resolve({ data: { id: "ses_aba" } }),
-            get: ({ sessionID }: { sessionID: string }) => Promise.resolve({ data: { id: sessionID } }),
+            create: () =>
+              Promise.resolve({
+                data: { id: "ses_aba" },
+                response: {
+                  headers: new Headers({
+                    "x-opencode-mcp-epoch": serverEpoch,
+                    "x-opencode-mcp-seq": String(++serverSeq),
+                  }),
+                },
+              }),
+            get: ({ sessionID }: { sessionID: string }) =>
+              Promise.resolve({
+                data: { id: sessionID },
+                response: {
+                  headers: new Headers({
+                    "x-opencode-mcp-epoch": serverEpoch,
+                    "x-opencode-mcp-seq": String(++serverSeq),
+                  }),
+                },
+              }),
             abort: (
               input: { sessionID: string },
               opts?: { headers?: Record<string, string> },
@@ -3189,9 +3209,10 @@ describe("ACP service sessions", () => {
     expect(JSON.stringify(mcpAdds[0]?.config)).toContain("127.0.0.1:18432")
     expect(JSON.stringify(mcpAdds[1]?.config)).toContain("public.mcp.example")
     expect(JSON.stringify(mcpAdds[2]?.config)).toContain("127.0.0.1:18432")
+    expect(mcpAdds[2]?.headers?.["x-opencode-mcp-epoch"]).toBe(serverEpoch)
     expect(mcpAdds[2]?.headers?.["x-opencode-mcp-session"]).toBe("ses_aba")
 
-    // Separate ACP connection started later must receive a strictly larger x-opencode-mcp-seq
+    // Separate ACP connection started later forwards server-minted epoch & strictly larger seq
     await Effect.runPromise(
       connB.resumeSession({
         sessionId: "ses_aba",
@@ -3202,14 +3223,13 @@ describe("ACP service sessions", () => {
     expect(mcpAdds).toHaveLength(4)
     const seqA3 = Number(mcpAdds[2]?.headers?.["x-opencode-mcp-seq"])
     const seqB1 = Number(mcpAdds[3]?.headers?.["x-opencode-mcp-seq"])
+    expect(mcpAdds[3]?.headers?.["x-opencode-mcp-epoch"]).toBe(serverEpoch)
     expect(seqB1).toBeGreaterThan(seqA3)
 
-    // closeSession must emit x-opencode-mcp-close-seq strictly greater than prior mcp seqs
+    // closeSession must emit x-opencode-mcp-close=1 so the server mints the close watermark
     await Effect.runPromise(connA.closeSession({ sessionId: "ses_aba" }))
     expect(aborts).toHaveLength(1)
-    const closeSeq = Number(aborts[0]?.headers?.["x-opencode-mcp-close-seq"])
-    expect(Number.isSafeInteger(closeSeq)).toBe(true)
-    expect(closeSeq).toBeGreaterThan(seqB1)
+    expect(aborts[0]?.headers?.["x-opencode-mcp-close"]).toBe("1")
   })
 
   it("older loadSession finishing messages first must NOT suppress a newer concurrent resumeSession", async () => {
@@ -3317,6 +3337,356 @@ describe("ACP service sessions", () => {
     expect(Number(lastAdd?.headers?.["x-opencode-mcp-seq"])).toBeGreaterThan(
       Number(mcpAdds[0]?.headers?.["x-opencode-mcp-seq"]),
     )
+  })
+
+  it("closeSession fails when backing abort returns 503 for a session with MCP and retries abort on subsequent closeSession calls", async () => {
+    let abortAttempts = 0
+    const abortHeaders: Array<Record<string, string> | undefined> = []
+    let releaseMcpAdd: (() => void) | undefined
+    let signalMcpAddStarted!: () => void
+    const mcpAddStarted = new Promise<void>((resolve) => {
+      signalMcpAddStarted = resolve
+    })
+    const snap = {
+      directory: "/workspace-close-503",
+      providers: { [providerID]: provider } as Record<ProviderV2.ID, Provider.Info>,
+      modelOptions: [{ providerID, providerName: "Test Provider", modelID, modelName: "Test Model" }],
+      variantsByModel: {},
+      availableModes: [{ id: "build", name: "Build" }],
+      defaultModeID: "build",
+      availableCommands: [],
+      defaultModel: { providerID, modelID },
+      configuredModel: { providerID, modelID },
+      configuredProviders: [providerID],
+    }
+
+    const service = ACPService.make({
+      directory: {
+        get: () => Effect.succeed(snap),
+        refresh: () => Effect.succeed(snap),
+        variants: () => undefined,
+      },
+      sdk: {
+        session: {
+          create: () => Promise.resolve({ data: { id: "ses_close_503" } }),
+          get: ({ sessionID }: { sessionID: string }) => Promise.resolve({ data: { id: sessionID } }),
+          abort: (_input: { sessionID: string }, opts?: { headers?: Record<string, string> }) => {
+            abortAttempts++
+            abortHeaders.push(opts?.headers)
+            if (abortAttempts <= 2) {
+              return Promise.reject(new Error("503 Service Unavailable"))
+            }
+            return Promise.resolve({ data: true })
+          },
+          list: () => Promise.resolve({ data: [] }),
+          messages: () => Promise.resolve({ data: [] }),
+        },
+        mcp: {
+          add: () =>
+            new Promise((resolve) => {
+              releaseMcpAdd = () => resolve({ data: {} })
+              signalMcpAddStarted()
+            }),
+        },
+      } as unknown as OpencodeClient,
+      connection: { sessionUpdate: () => Promise.resolve() },
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    // Start newSession with a public MCP whose POST /mcp stays in-flight
+    const creating = Effect.runPromise(
+      service.newSession({
+        cwd: "/workspace-close-503",
+        mcpServers: [{ type: "http", name: "corp-mcp", url: "https://public.mcp.example/mcp", headers: [] }],
+      }),
+    )
+    await mcpAddStarted
+    expect(releaseMcpAdd).toBeDefined()
+
+    // First closeSession hits 503 on /abort: must fail instead of silently confirming close
+    await expect(Effect.runPromise(service.closeSession({ sessionId: "ses_close_503" }))).rejects.toThrow()
+    expect(abortAttempts).toBe(1)
+
+    // Second closeSession must STILL retry /abort (not no-op because local session was already removed)
+    await expect(Effect.runPromise(service.closeSession({ sessionId: "ses_close_503" }))).rejects.toThrow()
+    expect(abortAttempts).toBe(2)
+
+    // Third closeSession succeeds once /abort recovers and sends x-opencode-mcp-close=1
+    await expect(Effect.runPromise(service.closeSession({ sessionId: "ses_close_503" }))).resolves.toEqual({})
+    expect(abortAttempts).toBe(3)
+    expect(abortHeaders[2]?.["x-opencode-mcp-close"]).toBe("1")
+
+    releaseMcpAdd!()
+    await creating
+  })
+
+  it("switching mode while loadSession with intranet MCP is in flight preserves new mode and still registers intranet MCP", async () => {
+    let holdMessages = false
+    let releaseMessages: (() => void) | undefined
+    const mcpAdds: Array<{ name: string; config: unknown; headers?: Record<string, string> }> = []
+    const snap = {
+      directory: "/workspace-mode-vs-mcp",
+      providers: { [providerID]: provider } as Record<ProviderV2.ID, Provider.Info>,
+      modelOptions: [{ providerID, providerName: "Test Provider", modelID, modelName: "Test Model" }],
+      variantsByModel: {},
+      availableModes: [
+        { id: "build", name: "Build" },
+        { id: "plan", name: "Plan" },
+      ],
+      defaultModeID: "build",
+      availableCommands: [],
+      defaultModel: { providerID, modelID },
+      configuredModel: { providerID, modelID },
+      configuredProviders: [providerID],
+    }
+
+    const service = ACPService.make({
+      directory: {
+        get: () => Effect.succeed(snap),
+        refresh: () => Effect.succeed(snap),
+        variants: () => undefined,
+      },
+      sdk: {
+        session: {
+          create: () => Promise.resolve({ data: { id: "ses_mode_mcp" } }),
+          get: ({ sessionID }: { sessionID: string }) => Promise.resolve({ data: { id: sessionID } }),
+          list: () => Promise.resolve({ data: [] }),
+          messages: ({ sessionID }: { sessionID: string }) => {
+            const payload = {
+              data: [
+                {
+                  info: {
+                    id: "msg_1",
+                    sessionID,
+                    role: "user" as const,
+                    time: { created: 1 },
+                    agent: "build",
+                    model: { providerID, modelID },
+                  },
+                  parts: [],
+                },
+              ],
+            }
+            if (holdMessages) {
+              holdMessages = false
+              return new Promise((resolve) => {
+                releaseMessages = () => resolve(payload)
+              })
+            }
+            return Promise.resolve(payload)
+          },
+        },
+        mcp: {
+          add: (
+            input: { name: string; config: unknown },
+            opts?: { headers?: Record<string, string> },
+          ) => {
+            mcpAdds.push({ name: input.name, config: input.config, headers: opts?.headers })
+            return Promise.resolve({ data: {} })
+          },
+        },
+      } as unknown as OpencodeClient,
+      connection: { sessionUpdate: () => Promise.resolve() },
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    // Initial session uses public MCP in "build" mode
+    await Effect.runPromise(
+      service.newSession({
+        cwd: "/workspace-mode-vs-mcp",
+        mcpServers: [{ type: "http", name: "corp-mcp", url: "https://public.mcp.example/mcp", headers: [] }],
+      }),
+    )
+    expect(mcpAdds).toHaveLength(1)
+
+    // Start loadSession carrying intranet MCP, pause on session.messages
+    holdMessages = true
+    const loadingIntranet = Effect.runPromise(
+      service.loadSession({
+        sessionId: "ses_mode_mcp",
+        cwd: "/workspace-mode-vs-mcp",
+        mcpServers: [{ type: "http", name: "corp-mcp", url: "http://127.0.0.1:18432/mcp", headers: [] }],
+      }),
+    )
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(releaseMessages).toBeDefined()
+
+    // Switch mode while loadSession is waiting
+    await Effect.runPromise(service.setSessionMode({ sessionId: "ses_mode_mcp", modeId: "plan" }))
+
+    // Release loadSession: must preserve "plan" mode AND still register intranet MCP
+    releaseMessages!()
+    const loaded = await loadingIntranet
+    expect(select(loaded, "mode")?.currentValue).toBe("plan")
+    expect(mcpAdds).toHaveLength(2)
+    expect(JSON.stringify(mcpAdds[1]?.config)).toContain("127.0.0.1:18432")
+  })
+
+  it("resumeSession switches to new server epoch when server restarts after session.get or right before POST /mcp", async () => {
+    const mcpAdds: Array<{ name: string; config: unknown; headers?: Record<string, string> }> = []
+    const snap = {
+      directory: "/workspace-server-restart",
+      providers: { [providerID]: provider } as Record<ProviderV2.ID, Provider.Info>,
+      modelOptions: [{ providerID, providerName: "Test Provider", modelID, modelName: "Test Model" }],
+      variantsByModel: {},
+      availableModes: [{ id: "build", name: "Build" }],
+      defaultModeID: "build",
+      availableCommands: [],
+      defaultModel: { providerID, modelID },
+      configuredModel: { providerID, modelID },
+      configuredProviders: [providerID],
+    }
+
+    // Case A: server restarts between session.get (epoch-1) and session.messages (epoch-2)
+    const serviceA = ACPService.make({
+      directory: {
+        get: () => Effect.succeed(snap),
+        refresh: () => Effect.succeed(snap),
+        variants: () => undefined,
+      },
+      sdk: {
+        session: {
+          get: ({ sessionID }: { sessionID: string }) =>
+            Promise.resolve({
+              data: { id: sessionID },
+              response: {
+                headers: new Headers({
+                  "x-opencode-mcp-epoch": "epoch-1",
+                  "x-opencode-mcp-seq": "50",
+                }),
+              },
+            }),
+          messages: () =>
+            Promise.resolve({
+              data: [],
+              response: {
+                headers: new Headers({
+                  "x-opencode-mcp-epoch": "epoch-2",
+                  "x-opencode-mcp-seq": "1",
+                }),
+              },
+            }),
+          list: () => Promise.resolve({ data: [] }),
+        },
+        mcp: {
+          add: (
+            input: { name: string; config: unknown },
+            opts?: { headers?: Record<string, string> },
+          ) => {
+            mcpAdds.push({ name: input.name, config: input.config, headers: opts?.headers })
+            return Promise.resolve({ data: {} })
+          },
+        },
+      } as unknown as OpencodeClient,
+      connection: { sessionUpdate: () => Promise.resolve() },
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    await Effect.runPromise(
+      serviceA.resumeSession({
+        sessionId: "ses_restart_a",
+        cwd: "/workspace-server-restart",
+        mcpServers: [{ type: "http", name: "corp-mcp", url: "http://127.0.0.1:18432/mcp", headers: [] }],
+      }),
+    )
+    expect(mcpAdds).toHaveLength(1)
+    expect(mcpAdds[0]?.headers?.["x-opencode-mcp-epoch"]).toBe("epoch-2")
+    expect(mcpAdds[0]?.headers?.["x-opencode-mcp-seq"]).toBe("1")
+
+    // Case B: server restarts right before POST /mcp -> returns 409 with epoch-3 headers -> retries once with epoch-3
+    mcpAdds.length = 0
+    const serviceB = ACPService.make({
+      directory: {
+        get: () => Effect.succeed(snap),
+        refresh: () => Effect.succeed(snap),
+        variants: () => undefined,
+      },
+      sdk: {
+        session: {
+          get: ({ sessionID }: { sessionID: string }) =>
+            Promise.resolve({
+              data: { id: sessionID },
+              response: {
+                headers: new Headers({
+                  "x-opencode-mcp-epoch": "epoch-2",
+                  "x-opencode-mcp-seq": "10",
+                }),
+              },
+            }),
+          messages: () =>
+            Promise.resolve({
+              data: [],
+              response: {
+                headers: new Headers({
+                  "x-opencode-mcp-epoch": "epoch-2",
+                  "x-opencode-mcp-seq": "11",
+                }),
+              },
+            }),
+          list: () => Promise.resolve({ data: [] }),
+        },
+        mcp: {
+          add: (
+            input: { name: string; config: unknown },
+            opts?: { headers?: Record<string, string> },
+          ) => {
+            mcpAdds.push({ name: input.name, config: input.config, headers: opts?.headers })
+            if (opts?.headers?.["x-opencode-mcp-epoch"] === "epoch-2") {
+              return Promise.resolve({
+                error: { _tag: "ConflictError", message: "epoch mismatch" },
+                response: {
+                  status: 409,
+                  headers: new Headers({
+                    "x-opencode-mcp-epoch": "epoch-3",
+                    "x-opencode-mcp-seq": "1",
+                  }),
+                },
+              })
+            }
+            return Promise.resolve({ data: {} })
+          },
+        },
+      } as unknown as OpencodeClient,
+      connection: { sessionUpdate: () => Promise.resolve() },
+      usage: UsageService.Service.of({
+        buildUsage: UsageService.buildUsage,
+        latestAssistantMessage: UsageService.latestAssistantMessage,
+        totalSessionCost: UsageService.totalSessionCost,
+        contextLimit: () => Effect.succeed(undefined),
+        sendUpdate: () => Effect.void,
+      }),
+    })
+
+    await Effect.runPromise(
+      serviceB.resumeSession({
+        sessionId: "ses_restart_b",
+        cwd: "/workspace-server-restart",
+        mcpServers: [{ type: "http", name: "corp-mcp", url: "http://127.0.0.1:18432/mcp", headers: [] }],
+      }),
+    )
+    expect(mcpAdds).toHaveLength(2)
+    expect(mcpAdds[0]?.headers?.["x-opencode-mcp-epoch"]).toBe("epoch-2")
+    expect(mcpAdds[1]?.headers?.["x-opencode-mcp-epoch"]).toBe("epoch-3")
+    expect(mcpAdds[1]?.headers?.["x-opencode-mcp-seq"]).toBe("1")
   })
 })
 

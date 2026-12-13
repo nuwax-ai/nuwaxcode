@@ -112,6 +112,23 @@ const cors = (corsOptions?: CorsOptions) =>
     { global: true },
   )
 
+// Stamp every server response with a server-minted monotonic sequence bound to this server's
+// MCP epoch at request entry so cross-host/cross-process ACP clients never depend on client clocks.
+const mcpOrderLayer = HttpRouter.middleware<{ requires: MCP.Service; handles: unknown }>()(
+  Effect.gen(function* () {
+    const mcp = yield* MCP.Service
+    return (effect) =>
+      Effect.gen(function* () {
+        const seq = mcp.nextSeq()
+        const response = yield* effect
+        return HttpServerResponse.setHeaders(response, {
+          "x-opencode-mcp-epoch": mcp.epoch,
+          "x-opencode-mcp-seq": String(seq),
+        })
+      })
+  }),
+).layer
+
 // Route tree:
 // - rootApiRoutes: typed /global/* and control routes; auth is declared by RootHttpApi.
 // - eventApiRoutes: typed SSE route with instance routing context and its existing API contract.
@@ -210,6 +227,7 @@ export function createRoutes(
       compressionLayer,
       corsVaryFix,
       fenceLayer.pipe(Layer.provide(Database.defaultLayer)),
+      mcpOrderLayer.pipe(Layer.provide(MCP.defaultLayer)),
       cors(corsOptions),
       Database.defaultLayer,
       Account.defaultLayer,

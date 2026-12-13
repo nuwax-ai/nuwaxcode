@@ -1302,6 +1302,23 @@ export function envBaseURL(
   return undefined
 }
 
+function envApiKey(
+  providerID: string,
+  envs: Record<string, string | undefined>,
+  npm?: string,
+): string | undefined {
+  if (npm) {
+    if (npm === "@ai-sdk/openai") return envs["OPENAI_API_KEY"] || undefined
+    if (npm === "@ai-sdk/anthropic") return envs["ANTHROPIC_API_KEY"] || undefined
+    if (npm === "gitlab-ai-provider") return envs["GITLAB_TOKEN"] || undefined
+    return undefined
+  }
+  if (providerID === "openai") return envs["OPENAI_API_KEY"] || undefined
+  if (providerID === "anthropic") return envs["ANTHROPIC_API_KEY"] || undefined
+  if (providerID === "gitlab") return envs["GITLAB_TOKEN"] || undefined
+  return undefined
+}
+
 export function isCustomEndpoint(
   providerID: string,
   endpoint: string | undefined,
@@ -1345,11 +1362,12 @@ function providerConfiguredEndpoint(
     typeof cfgProvider?.options?.baseURL === "string" && cfgProvider.options.baseURL !== ""
       ? cfgProvider.options.baseURL
       : undefined
-  if (isGitLabProvider(providerID, cfgProvider?.npm ?? fallbackNpm) && instanceUrl) return instanceUrl
+  const effectiveNpm = fallbackNpm ?? cfgProvider?.npm
+  if (isGitLabProvider(providerID, effectiveNpm) && instanceUrl) return instanceUrl
   if (baseURL) return baseURL
   if (instanceUrl) return instanceUrl
   if (typeof cfgProvider?.api === "string" && cfgProvider.api !== "") return cfgProvider.api
-  if (providerID && envs) return envBaseURL(providerID, envs, cfgProvider?.npm ?? fallbackNpm)
+  if (providerID && envs) return envBaseURL(providerID, envs, effectiveNpm)
   return undefined
 }
 
@@ -1740,7 +1758,9 @@ export const layer = Layer.effect(
           if (hasExplicitProviderApiKey(cfgProvider)) return true
           if (explicitOnly.has(providerID) && !cfgProvider) return false
           const envKeys = cfgProvider?.env ?? database[providerID]?.env ?? []
-          return envKeys.some((item) => Boolean(envs[item]))
+          if (envKeys.some((item) => Boolean(envs[item]))) return true
+          if (envApiKey(providerID, envs, cfgProvider?.npm ?? modelsDev[providerID]?.npm)) return true
+          return Object.values(cfgProvider?.models ?? {}).some((m) => Boolean(envApiKey(providerID, envs, m.provider?.npm)))
         }
         const configuredProviders = new Set<string>([
           ...Object.keys(cfg.provider ?? {}),
@@ -1967,19 +1987,24 @@ export const layer = Layer.effect(
           if (!isProviderAllowed(providerID)) continue
           if (authInfo.type === "api") {
             const cfgProvider = cfg.provider?.[providerID]
-            const fallbackNpm =
-              modelsDev[providerID]?.npm ??
-              Object.values(database[providerID]?.models ?? {}).find((m) => envBaseURL(providerID, envs, m.api.npm))
-                ?.api.npm ??
-              Object.values(database[providerID]?.models ?? {}).find((m) => sdkOfficialOrigin(m.api.npm))?.api.npm
-            const configuredEndpoint = providerConfiguredEndpoint(cfgProvider, providerID, envs, fallbackNpm)
-            const catalogApi = modelsDev[providerID]?.api ?? sdkOfficialOrigin(cfgProvider?.npm ?? fallbackNpm)
-            // Keep env credentials and source="env" intact when pointing at a custom gateway.
-            if (
-              providers[providerID]?.source === "env" &&
-              (isCustomEndpoint(providerID, configuredEndpoint, authInfo, catalogApi) ||
-                hasCustomModelEndpoint(providerID, cfgProvider, authInfo, catalogApi))
-            ) {
+            const models = Object.values(database[providerID]?.models ?? {})
+            const candidateNpms = Array.from(
+              new Set([cfgProvider?.npm, modelsDev[providerID]?.npm, ...models.map((m) => m.api.npm)]),
+            )
+            // Keep env credentials and source="env" intact when pointing at a custom gateway,
+            // including SDK-native env keys (GITLAB_TOKEN/OPENAI_API_KEY/ANTHROPIC_API_KEY) when provider.env is omitted
+            // or when a model-level npm overrides a different provider-level npm.
+            const preserveEnvKey = candidateNpms.some((npm) => {
+              const configuredEndpoint = providerConfiguredEndpoint(cfgProvider, providerID, envs, npm)
+              const catalogApi = modelsDev[providerID]?.api ?? sdkOfficialOrigin(npm)
+              const hasEnvKey = providers[providerID]?.source === "env" || Boolean(envApiKey(providerID, envs, npm))
+              return (
+                hasEnvKey &&
+                (isCustomEndpoint(providerID, configuredEndpoint, authInfo, catalogApi) ||
+                  hasCustomModelEndpoint(providerID, cfgProvider, authInfo, catalogApi))
+              )
+            })
+            if (preserveEnvKey) {
               continue
             }
             mergeProvider(providerID, {

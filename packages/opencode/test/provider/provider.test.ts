@@ -1079,6 +1079,74 @@ itCatalogWithPublicApis.instance(
   },
 )
 
+it.instance(
+  "model-level gitlab-ai-provider omitting provider.env keeps GITLAB_TOKEN over stale auth.json api key",
+  Effect.gen(function* () {
+    yield* set("GITLAB_INSTANCE_URL", "http://127.0.0.1:18432")
+    yield* set("GITLAB_TOKEN", "intranet-env-gitlab-token")
+    yield* remove("GITLAB_AI_GATEWAY_URL")
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      "gitlab-team-no-env": { type: "api", key: "old-public-gitlab-token" },
+    })
+
+    const capturedAuthHeaders: string[] = []
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+          const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined))
+          const token = headers.get("authorization") ?? headers.get("private-token") ?? ""
+          if (url.includes("/direct_access")) {
+            capturedAuthHeaders.push(token)
+            return new Response(JSON.stringify({ token: "direct-access-token", headers: {} }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            })
+          }
+          return new Response(JSON.stringify({ error: { message: "stop" } }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          })
+        }) as typeof fetch),
+      ),
+      (spy) => Effect.sync(() => spy.mockRestore()),
+    )
+
+    const svc = yield* Provider.Service
+    const providers = yield* svc.list()
+    const team = providers[ProviderV2.ID.make("gitlab-team-no-env")]
+    expect(team).toBeDefined()
+    expect(team?.key).not.toBe("old-public-gitlab-token")
+
+    const model = yield* svc.getModel(
+      ProviderV2.ID.make("gitlab-team-no-env"),
+      ModelV2.ID.make("duo-chat-haiku-4-5"),
+    )
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(capturedAuthHeaders.length).toBeGreaterThanOrEqual(1)
+    expect(capturedAuthHeaders.every((h) => h.includes("intranet-env-gitlab-token"))).toBe(true)
+    expect(capturedAuthHeaders.some((h) => h.includes("old-public-gitlab-token"))).toBe(false)
+  }),
+  {
+    config: {
+      model: "gitlab-team-no-env/duo-chat-haiku-4-5",
+      provider: {
+        "gitlab-team-no-env": {
+          npm: "@ai-sdk/openai-compatible",
+          models: {
+            "duo-chat-haiku-4-5": {
+              name: "Duo Chat Haiku 4.5",
+              provider: { npm: "gitlab-ai-provider" },
+            },
+          },
+        },
+      },
+    },
+  },
+)
+
 itCatalogWithPublicApis.instance(
   "openai catalog api=https://api.openai.com/v1 does not override OPENAI_BASE_URL",
   Effect.gen(function* () {

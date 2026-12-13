@@ -3,7 +3,7 @@ import { Effect, Schema } from "effect"
 import { HttpServerRequest } from "effect/unstable/http"
 import { HttpApiBuilder, HttpApiError } from "effect/unstable/httpapi"
 import { InstanceHttpApi } from "../api"
-import { McpServerNotFoundError } from "../errors"
+import { ConflictError, McpServerNotFoundError } from "../errors"
 import { AddPayload, AuthCallbackPayload, StatusMap, UnsupportedOAuthError } from "../groups/mcp"
 
 export const mcpHandlers = HttpApiBuilder.group(InstanceHttpApi, "mcp", (handlers) =>
@@ -16,13 +16,33 @@ export const mcpHandlers = HttpApiBuilder.group(InstanceHttpApi, "mcp", (handler
 
     const add = Effect.fn("McpHttpApi.add")(function* (ctx: { payload: typeof AddPayload.Type }) {
       const req = yield* HttpServerRequest.HttpServerRequest
+      const epochRaw = req.headers["x-opencode-mcp-epoch"]
+      const epoch = typeof epochRaw === "string" && epochRaw !== "" ? epochRaw : undefined
+      const clientRaw = req.headers["x-opencode-mcp-client"]
+      const clientId = typeof clientRaw === "string" && clientRaw !== "" ? clientRaw : undefined
       const seqRaw = req.headers["x-opencode-mcp-seq"]
       const seq = seqRaw !== undefined ? Number(seqRaw) : NaN
       const sessionRaw = req.headers["x-opencode-mcp-session"]
       const sessionId = typeof sessionRaw === "string" && sessionRaw !== "" ? sessionRaw : undefined
-      const version =
-        Number.isSafeInteger(seq) && seq >= 0 ? { seq, ...(sessionId ? { sessionId } : {}) } : undefined
-      const result = (yield* mcp.add(ctx.payload.name, ctx.payload.config, version)).status
+      const version: MCP.AddVersion | undefined =
+        Number.isSafeInteger(seq) && seq >= 0
+          ? epoch !== undefined
+            ? { kind: "server", epoch, seq, ...(sessionId ? { sessionId } : {}) }
+            : clientId !== undefined
+              ? { kind: "legacy", clientId, seq, ...(sessionId ? { sessionId } : {}) }
+              : undefined
+          : undefined
+      const outcome = yield* mcp.add(ctx.payload.name, ctx.payload.config, version)
+      if (outcome.rejected) {
+        return yield* new ConflictError({
+          message:
+            outcome.rejected === "epoch_mismatch"
+              ? "MCP server epoch mismatch; retry with fresh server epoch"
+              : "Legacy MCP update rejected after server-epoch update or session close",
+          resource: ctx.payload.name,
+        })
+      }
+      const result = outcome.status
       return yield* Schema.decodeUnknownEffect(StatusMap)(
         "status" in result ? { [ctx.payload.name]: result } : result,
       ).pipe(Effect.mapError(() => new HttpApiError.BadRequest({})))

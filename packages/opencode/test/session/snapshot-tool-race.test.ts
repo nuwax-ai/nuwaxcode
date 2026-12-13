@@ -35,6 +35,8 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 const mcp = Layer.succeed(
   MCP.Service,
   MCP.Service.of({
+    epoch: "test-epoch",
+    nextSeq: () => 1,
     status: () => Effect.succeed({}),
     clients: () => Effect.succeed({}),
     tools: () => Effect.succeed({}),
