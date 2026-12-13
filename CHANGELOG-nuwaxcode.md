@@ -4,6 +4,15 @@
 
 ## Unreleased
 
+## v1.17.13 (2026-12-13)
+
+### 🐛 修复
+
+- **ACP `session/resume` 与 `session/close` 协议入口修复**：`packages/opencode/src/acp/agent.ts` 此前的方法名为 `resumeSession` / `closeSession`，与 `@agentclientprotocol/sdk` 0.16.1 的 `AgentSideConnection` 分发名不匹配，导致真实 ACP 客户端调用 `session/resume` 或 `session/close` 时返回 `-32601 Method not found`。现已更名为 `unstable_resumeSession` / `unstable_closeSession` 并补齐真实 JSON-RPC 协议端到端测试。
+- **在途 MCP 连接关闭中止与目录级客户端隔离**：服务端在 `POST /mcp` 注册期间追踪在途远程/本地连接（涵盖 StreamableHTTP/SSE 握手、`tools/list` 及 stdio 握手），会话通过 `/session/:id/abort` 确认关闭或收到更高代次注册时立即中止在途传输、阻断回退 SSE `GET` 与未提交配置泄漏；同时将取消守卫限定在注册未提交或已取消阶段，确保已连接成功的目录级远程 MCP 客户端在原会话关闭后仍可正常使用，并修复空白 `x-opencode-mcp-close-seq` 请求头误触发关闭水位的问题。
+
+---
+
 ## v1.17.12 (2026-12-13)
 
 ### 🐛 修复
