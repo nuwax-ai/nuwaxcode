@@ -45,6 +45,39 @@ const request = Effect.fnUntraced(function* (
 
 const json = <A>(response: Response) => Effect.promise(() => response.json() as Promise<A>)
 
+type JsonRpcMessage = { id?: number | string; method?: string }
+
+const mcpResult = (message: JsonRpcMessage) =>
+  new Response(
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id: message.id,
+      result:
+        message.method === "initialize"
+          ? {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {}, resources: {} },
+              serverInfo: { name: "mock", version: "1" },
+            }
+          : message.method === "resources/list"
+            ? { resources: [{ uri: "file:///doc", name: "doc" }] }
+            : { tools: [{ name: "echo", description: "echo", inputSchema: { type: "object" } }] },
+    }),
+    { status: 200, headers: { "content-type": "application/json" } },
+  )
+
+// Minimal MCP server answering StreamableHTTP POSTs with direct JSON responses.
+const mcpJsonRpc =
+  (onRequest?: (message: JsonRpcMessage, init?: RequestInit) => Response | Promise<Response> | undefined) =>
+  async (input: string | URL | Request, init?: RequestInit) => {
+    const parsed = JSON.parse(String(init?.body)) as JsonRpcMessage | JsonRpcMessage[]
+    const message = Array.isArray(parsed) ? parsed[0] : parsed
+    const response = await onRequest?.(message, init)
+    if (response) return response
+    if (message.method?.startsWith("notifications/")) return new Response(null, { status: 202 })
+    return mcpResult(message)
+  }
+
 const readResponse = Effect.fnUntraced(function* (input: { app: TestApp; path: string; headers: HeadersInit }) {
   const response = yield* Effect.promise(() =>
     Promise.resolve(input.app.request(input.path, { method: "POST", headers: input.headers })),
@@ -798,7 +831,10 @@ describe("mcp HttpApi", () => {
 
         yield* Effect.acquireRelease(
           Effect.sync(() =>
-            spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request, init?: RequestInit) => {
+            spyOn(globalThis, "fetch").mockImplementation((async (
+              input: string | URL | Request,
+              init?: RequestInit,
+            ) => {
               const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
               const method = init?.method ?? (input instanceof Request ? input.method : "GET")
               requests.push({ method, url, afterAbort: abortedDone })
@@ -862,6 +898,183 @@ describe("mcp HttpApi", () => {
         // MCP registration must have been cleaned up
         const connectRes = yield* request(handler, "/mcp/inflight-mcp/connect", tmp.directory, { method: "POST" })
         expect(connectRes.status).toBe(404)
+      }),
+    { config: { mcp: {} } },
+  )
+
+  it.instance(
+    "keeps an already registered remote MCP client usable after its registering session is closed",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* TestInstance
+        const handler = HttpApiApp.webHandler()
+        const methods: string[] = []
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            spyOn(globalThis, "fetch").mockImplementation(
+              mcpJsonRpc((message) => {
+                methods.push(message.method!)
+                return message.method === "notifications/initialized" ? undefined : mcpResult(message)
+              }) as typeof fetch,
+            ),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        )
+
+        const probe = yield* request(handler, McpPaths.status, tmp.directory)
+        const added = yield* request(handler, McpPaths.status, tmp.directory, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-opencode-mcp-epoch": probe.headers.get("x-opencode-mcp-epoch")!,
+            "x-opencode-mcp-seq": probe.headers.get("x-opencode-mcp-seq")!,
+            "x-opencode-mcp-session": "ses_mcp_owner",
+          },
+          body: JSON.stringify({
+            name: "shared-mcp",
+            config: { type: "remote", url: "http://127.0.0.1:18497/mcp", enabled: true, oauth: false },
+          }),
+        })
+        expect(added.status).toBe(200)
+        expect(yield* json(added)).toMatchObject({ "shared-mcp": { status: "connected" } })
+
+        // session/close of the registering session only fences that session's later registrations
+        const closed = yield* request(handler, "/session/ses_mcp_owner/abort", tmp.directory, {
+          method: "POST",
+          headers: { "x-opencode-mcp-close": "1" },
+        })
+        expect(closed.status).toBe(200)
+
+        // The directory-level client stays connected and keeps serving the directory's other sessions
+        const status = yield* request(handler, McpPaths.status, tmp.directory)
+        expect(yield* json(status)).toMatchObject({ "shared-mcp": { status: "connected" } })
+
+        methods.length = 0
+        const resources = yield* request(handler, "/experimental/resource", tmp.directory)
+        expect(methods).toEqual(["resources/list"])
+        expect(yield* json(resources)).toEqual({
+          "shared-mcp:doc": { name: "doc", uri: "file:///doc", client: "shared-mcp" },
+        })
+      }),
+    { config: { mcp: {} } },
+  )
+
+  it.instance(
+    "aborts the in-flight tools/list request when /session/:id/abort confirms close",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* TestInstance
+        const handler = HttpApiApp.webHandler()
+        const requests: Array<{ method: string; afterAbort: boolean; signal?: AbortSignal | null }> = []
+        let abortedDone = false
+        let releaseToolsList: (() => void) | undefined
+        let signalToolsListStarted!: () => void
+        const toolsListStarted = new Promise<void>((resolve) => {
+          signalToolsListStarted = resolve
+        })
+
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            spyOn(globalThis, "fetch").mockImplementation(
+              mcpJsonRpc(async (message, init) => {
+                requests.push({ method: message.method!, afterAbort: abortedDone, signal: init?.signal })
+                if (message.method === "tools/list") {
+                  signalToolsListStarted()
+                  await new Promise<void>((resolve) => {
+                    releaseToolsList = resolve
+                  })
+                }
+                return mcpResult(message)
+              }) as typeof fetch,
+            ),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        )
+
+        const probe = yield* request(handler, McpPaths.status, tmp.directory)
+        const addPromise = Promise.resolve(
+          handler.handler(
+            new Request(`http://localhost${McpPaths.status}`, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "x-opencode-directory": tmp.directory,
+                "x-opencode-mcp-epoch": probe.headers.get("x-opencode-mcp-epoch")!,
+                "x-opencode-mcp-seq": probe.headers.get("x-opencode-mcp-seq")!,
+                "x-opencode-mcp-session": "ses_tools_list",
+              },
+              body: JSON.stringify({
+                name: "inflight-tools",
+                config: { type: "remote", url: "http://127.0.0.1:18496/mcp", enabled: true, oauth: false },
+              }),
+            }),
+            context,
+          ),
+        )
+
+        yield* Effect.promise(() => toolsListStarted)
+        expect(requests.map((request) => request.method)).toEqual([
+          "initialize",
+          "notifications/initialized",
+          "tools/list",
+        ])
+
+        const abortRes = yield* request(handler, "/session/ses_tools_list/abort", tmp.directory, {
+          method: "POST",
+          headers: { "x-opencode-mcp-close": "1" },
+        })
+        expect(abortRes.status).toBe(200)
+        abortedDone = true
+
+        // The tools/list request already in flight is aborted instead of running to completion
+        expect(requests.at(-1)?.signal?.aborted).toBe(true)
+
+        releaseToolsList?.()
+        const addRes = yield* Effect.promise(() => addPromise)
+        expect(addRes.status).toBe(200)
+        expect(requests.filter((request) => request.afterAbort)).toEqual([])
+
+        const connectRes = yield* request(handler, "/mcp/inflight-tools/connect", tmp.directory, { method: "POST" })
+        expect(connectRes.status).toBe(404)
+      }),
+    { config: { mcp: {} } },
+  )
+
+  it.instance(
+    "ignores a blank x-opencode-mcp-close-seq instead of arming a close watermark",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* TestInstance
+        const handler = HttpApiApp.webHandler()
+        const urls: string[] = []
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+              const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+              urls.push(url)
+              return new Response("mock-stop", { status: 500 })
+            }) as typeof fetch),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        )
+
+        const aborted = yield* request(handler, "/session/ses_blank_close_seq/abort", tmp.directory, {
+          method: "POST",
+          headers: { "x-opencode-mcp-close-seq": "" },
+        })
+        expect(aborted.status).toBe(200)
+
+        // No watermark was armed, so an unversioned registration in this directory still proceeds
+        const added = yield* request(handler, McpPaths.status, tmp.directory, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            name: "corp-mcp",
+            config: { type: "remote", url: "http://127.0.0.1:18432/mcp", oauth: false },
+          }),
+        })
+        expect(added.status).toBe(200)
+        expect(urls.some((url) => url.startsWith("http://127.0.0.1:18432/mcp"))).toBe(true)
       }),
     { config: { mcp: {} } },
   )

@@ -236,7 +236,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         yield* mcp.invalidateSession(ctx.params.sessionID, { kind: "server" })
       } else {
         const closeSeqRaw = req.headers["x-opencode-mcp-close-seq"]
-        const closeSeq = closeSeqRaw !== undefined ? Number(closeSeqRaw) : NaN
+        const closeSeq = closeSeqRaw?.trim() ? Number(closeSeqRaw) : NaN
         if (Number.isSafeInteger(closeSeq) && closeSeq >= 0) {
           const epochRaw = req.headers["x-opencode-mcp-epoch"]
           const epoch = typeof epochRaw === "string" && epochRaw !== "" ? epochRaw : undefined

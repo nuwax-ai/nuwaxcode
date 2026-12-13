@@ -223,7 +223,7 @@ export const layer = Layer.effect(
     type Transport = StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport
     type ConnectControl = {
       readonly isCancelled: () => boolean
-      readonly setTransport: (transport?: Transport) => void
+      readonly setCloser: (close?: () => Promise<unknown>) => void
     }
     const activeAdds = new Set<{ readonly isCancelled: () => boolean; readonly abort: () => void }>()
     const cancelActiveAdds = () => {
@@ -328,11 +328,11 @@ export const layer = Layer.effect(
       for (const { name, create: makeTransport } of transports) {
         if (control?.isCancelled()) break
         const transport = makeTransport()
-        control?.setTransport(transport)
+        control?.setCloser(() => transport.close())
         const result = yield* connectTransport(transport, connectTimeout).pipe(
-          Effect.ensuring(Effect.sync(() => control?.setTransport(undefined))),
           Effect.map((client) => ({ client, transportName: name })),
           Effect.catch((error) => {
+            control?.setCloser(undefined)
             if (control?.isCancelled()) {
               lastStatus = { status: "disabled" as const }
               return Effect.void
@@ -373,7 +373,11 @@ export const layer = Layer.effect(
             return Effect.void
           }),
         )
-        if (result) return { client: result.client, status: { status: "connected" } as Status }
+        if (result) {
+          control?.setCloser(() => result.client.close())
+          return { client: result.client, status: { status: "connected" } as Status }
+        }
+        control?.setCloser(undefined)
         if (control?.isCancelled()) break
         // If this was an auth error, stop trying other transports
         if (lastStatus?.status === "needs_auth" || lastStatus?.status === "needs_client_registration") break
@@ -388,7 +392,11 @@ export const layer = Layer.effect(
     const connectLocal = Effect.fn("MCP.connectLocal")(function* (
       key: string,
       mcp: ConfigMCPV1.Info & { type: "local" },
+      control?: ConnectControl,
     ) {
+      if (control?.isCancelled()) {
+        return { client: undefined as MCPClient | undefined, status: { status: "disabled" as const } as Status }
+      }
       const [cmd, ...args] = mcp.command
       const baseDir = yield* InstanceState.directory
       const cwd = mcp.cwd ? path.resolve(baseDir, mcp.cwd) : baseDir
@@ -403,14 +411,22 @@ export const layer = Layer.effect(
           ...mcp.environment,
         },
       })
+      control?.setCloser(() => transport.close())
 
       const connectTimeout = mcp.timeout ?? DEFAULT_TIMEOUT
       return yield* connectTransport(transport, connectTimeout).pipe(
-        Effect.map((client): { client: MCPClient | undefined; status: Status } => ({
-          client,
-          status: { status: "connected" },
-        })),
+        Effect.map((client): { client: MCPClient | undefined; status: Status } => {
+          control?.setCloser(() => client.close())
+          return {
+            client,
+            status: { status: "connected" },
+          }
+        }),
         Effect.catch((error): Effect.Effect<{ client: MCPClient | undefined; status: Status }> => {
+          control?.setCloser(undefined)
+          if (control?.isCancelled()) {
+            return Effect.succeed({ client: undefined, status: { status: "disabled" } })
+          }
           const msg = error instanceof Error ? error.message : String(error)
           return Effect.succeed({ client: undefined, status: { status: "failed", error: msg } })
         }),
@@ -426,7 +442,7 @@ export const layer = Layer.effect(
         const { client: mcpClient, status } =
           mcp.type === "remote"
             ? yield* connectRemote(key, mcp as ConfigMCPV1.Info & { type: "remote" }, control)
-            : yield* connectLocal(key, mcp as ConfigMCPV1.Info & { type: "local" })
+            : yield* connectLocal(key, mcp as ConfigMCPV1.Info & { type: "local" }, control)
 
         if (!mcpClient) {
           if (!control?.isCancelled() && status.status !== "connected" && status.status !== "disabled") {
@@ -773,54 +789,60 @@ export const layer = Layer.effect(
           if (version && isStaleVersion(key, sessionKey, version, false)) {
             return { status: s.status }
           }
-          const isCancelled = () =>
-            Boolean(checkVersionRejection(directory, key, sessionKey, version)) ||
-            Boolean(version && isStaleVersion(key, sessionKey, version, false))
-          let currentTransport: Transport | undefined
+          let aborted = false
+          let committed = false
+          const isCancelled = () => {
+            if (aborted) return true
+            if (committed) return false
+            return (
+              Boolean(checkVersionRejection(directory, key, sessionKey, version)) ||
+              Boolean(version && isStaleVersion(key, sessionKey, version, false))
+            )
+          }
+          let closeActive: (() => Promise<unknown>) | undefined
           const activeEntry = {
             isCancelled,
             abort: () => {
-              const transport = currentTransport
-              currentTransport = undefined
-              if (transport) void transport.close().catch(() => undefined)
+              aborted = true
+              const close = closeActive
+              closeActive = undefined
+              if (close) void close().catch(() => undefined)
             },
           }
           const control: ConnectControl = {
             isCancelled,
-            setTransport: (transport) => {
-              currentTransport = transport
-              if (transport && isCancelled()) activeEntry.abort()
+            setCloser: (close) => {
+              closeActive = close
+              if (close && isCancelled()) activeEntry.abort()
             },
           }
           activeAdds.add(activeEntry)
-          const prevConfig = s.config[name]
           const prevStatus = s.status[name]
           const prevClient = s.clients[name]
-          s.config[name] = mcp
           yield* createAndStore(name, mcp, control).pipe(
             Effect.ensuring(
               Effect.sync(() => {
                 activeAdds.delete(activeEntry)
-                currentTransport = undefined
+                closeActive = undefined
               }),
             ),
           )
           if (isCancelled()) {
+            aborted = true
             if (s.clients[name] !== prevClient) {
               yield* closeClient(s, name)
               delete s.clients[name]
             }
-            if (prevConfig !== undefined) {
-              s.config[name] = prevConfig
-              if (s.clients[name] === prevClient && prevClient !== undefined && prevStatus !== undefined) {
-                s.status[name] = prevStatus
-              } else {
-                s.status[name] = { status: "disabled" }
-              }
+            if (s.clients[name] === prevClient && prevStatus !== undefined) {
+              s.status[name] = prevStatus
+            } else if (s.config[name] !== undefined) {
+              s.status[name] = { status: "disabled" }
             } else {
-              delete s.config[name]
               delete s.status[name]
             }
+          } else {
+            committed = true
+            s.config[name] = mcp
           }
           return { status: s.status }
         }),
