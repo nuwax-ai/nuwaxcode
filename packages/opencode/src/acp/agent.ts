@@ -52,11 +52,11 @@ export class Agent implements ACPAgent {
     return run(this.service.listSessions(params))
   }
 
-  resumeSession(params: ResumeSessionRequest) {
+  unstable_resumeSession(params: ResumeSessionRequest) {
     return run(this.service.resumeSession(params))
   }
 
-  closeSession(params: CloseSessionRequest) {
+  unstable_closeSession(params: CloseSessionRequest) {
     return run(this.service.closeSession(params))
   }
 

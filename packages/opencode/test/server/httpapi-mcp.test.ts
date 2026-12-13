@@ -781,4 +781,88 @@ describe("mcp HttpApi", () => {
       }),
     { config: { mcp: {} } },
   )
+
+  it.instance(
+    "does not issue fallback SSE GET after /session/:id/abort confirms close while StreamableHTTP POST is in flight",
+    () =>
+      Effect.gen(function* () {
+        const tmp = yield* TestInstance
+        const handler = HttpApiApp.webHandler()
+        const requests: Array<{ method: string; url: string; afterAbort: boolean }> = []
+        let abortedDone = false
+        let releaseFirstPost: (() => void) | undefined
+        let signalFirstPostStarted!: () => void
+        const firstPostStarted = new Promise<void>((resolve) => {
+          signalFirstPostStarted = resolve
+        })
+
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request, init?: RequestInit) => {
+              const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url
+              const method = init?.method ?? (input instanceof Request ? input.method : "GET")
+              requests.push({ method, url, afterAbort: abortedDone })
+              if (requests.length === 1) {
+                signalFirstPostStarted()
+                await new Promise<void>((resolve) => {
+                  releaseFirstPost = resolve
+                })
+                return new Response("streamable-http-failed", { status: 500 })
+              }
+              return new Response("unexpected-followup", { status: 500 })
+            }) as typeof fetch),
+          ),
+          (spy) => Effect.sync(() => spy.mockRestore()),
+        )
+
+        const probe = yield* request(handler, McpPaths.status, tmp.directory)
+        const epoch = probe.headers.get("x-opencode-mcp-epoch")!
+        const seq = probe.headers.get("x-opencode-mcp-seq")!
+
+        // Start POST /mcp; StreamableHTTP POST begins before close
+        const addPromise = Promise.resolve(
+          handler.handler(
+            new Request(`http://localhost${McpPaths.status}`, {
+              method: "POST",
+              headers: {
+                "content-type": "application/json",
+                "x-opencode-directory": tmp.directory,
+                "x-opencode-mcp-epoch": epoch,
+                "x-opencode-mcp-seq": seq,
+                "x-opencode-mcp-session": "ses_inflight_sse",
+              },
+              body: JSON.stringify({
+                name: "inflight-mcp",
+                config: { type: "remote", url: "http://127.0.0.1:18499/mcp", enabled: true, oauth: false },
+              }),
+            }),
+            context,
+          ),
+        )
+
+        yield* Effect.promise(() => firstPostStarted)
+
+        // Close session via /abort while first StreamableHTTP POST is still in flight
+        const abortRes = yield* request(handler, "/session/ses_inflight_sse/abort", tmp.directory, {
+          method: "POST",
+          headers: { "x-opencode-mcp-close": "1" },
+        })
+        expect(abortRes.status).toBe(200)
+        abortedDone = true
+
+        // Let the initial pre-close StreamableHTTP POST fail with 500
+        releaseFirstPost?.()
+        const addRes = yield* Effect.promise(() => addPromise)
+        expect(addRes.status).toBe(200)
+
+        // No fallback SSE GET or any other request may be emitted after /abort confirmed close
+        expect(requests.filter((r) => r.afterAbort)).toEqual([])
+        expect(requests).toHaveLength(1)
+
+        // MCP registration must have been cleaned up
+        const connectRes = yield* request(handler, "/mcp/inflight-mcp/connect", tmp.directory, { method: "POST" })
+        expect(connectRes.status).toBe(404)
+      }),
+    { config: { mcp: {} } },
+  )
 })

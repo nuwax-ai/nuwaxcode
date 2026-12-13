@@ -221,6 +221,16 @@ export const layer = Layer.effect(
     const legacyClosedSessionSeqs = new Map<string, number>()
 
     type Transport = StdioClientTransport | StreamableHTTPClientTransport | SSEClientTransport
+    type ConnectControl = {
+      readonly isCancelled: () => boolean
+      readonly setTransport: (transport?: Transport) => void
+    }
+    const activeAdds = new Set<{ readonly isCancelled: () => boolean; readonly abort: () => void }>()
+    const cancelActiveAdds = () => {
+      for (const entry of activeAdds) {
+        if (entry.isCancelled()) entry.abort()
+      }
+    }
 
     /**
      * Connect a client via the given transport with resource safety:
@@ -245,7 +255,14 @@ export const layer = Layer.effect(
     const connectRemote = Effect.fn("MCP.connectRemote")(function* (
       key: string,
       mcp: ConfigMCPV1.Info & { type: "remote" },
+      control?: ConnectControl,
     ) {
+      if (control?.isCancelled()) {
+        return {
+          client: undefined as MCPClient | undefined,
+          status: { status: "disabled" as const },
+        }
+      }
       const oauthDisabled = mcp.oauth === false
       const oauthConfig = typeof mcp.oauth === "object" ? mcp.oauth : undefined
       const url = remoteURL(mcp.url)
@@ -275,30 +292,51 @@ export const layer = Layer.effect(
         )
       }
 
-      const transports: Array<{ name: string; transport: TransportWithAuth }> = [
+      const guardedFetch = control
+        ? (((input: string | URL | Request, init?: RequestInit) => {
+            if (control.isCancelled()) {
+              return Promise.reject(new Error("MCP connection cancelled"))
+            }
+            return globalThis.fetch(input, init)
+          }) as typeof fetch)
+        : undefined
+
+      const transports: Array<{ name: string; create: () => TransportWithAuth }> = [
         {
           name: "StreamableHTTP",
-          transport: new StreamableHTTPClientTransport(url, {
-            authProvider,
-            requestInit: mcp.headers ? { headers: mcp.headers } : undefined,
-          }),
+          create: () =>
+            new StreamableHTTPClientTransport(url, {
+              authProvider,
+              requestInit: mcp.headers ? { headers: mcp.headers } : undefined,
+              ...(guardedFetch ? { fetch: guardedFetch } : {}),
+            }),
         },
         {
           name: "SSE",
-          transport: new SSEClientTransport(url, {
-            authProvider,
-            requestInit: mcp.headers ? { headers: mcp.headers } : undefined,
-          }),
+          create: () =>
+            new SSEClientTransport(url, {
+              authProvider,
+              requestInit: mcp.headers ? { headers: mcp.headers } : undefined,
+              ...(guardedFetch ? { fetch: guardedFetch } : {}),
+            }),
         },
       ]
 
       const connectTimeout = mcp.timeout ?? DEFAULT_TIMEOUT
       let lastStatus: Status | undefined
 
-      for (const { name, transport } of transports) {
+      for (const { name, create: makeTransport } of transports) {
+        if (control?.isCancelled()) break
+        const transport = makeTransport()
+        control?.setTransport(transport)
         const result = yield* connectTransport(transport, connectTimeout).pipe(
+          Effect.ensuring(Effect.sync(() => control?.setTransport(undefined))),
           Effect.map((client) => ({ client, transportName: name })),
           Effect.catch((error) => {
+            if (control?.isCancelled()) {
+              lastStatus = { status: "disabled" as const }
+              return Effect.void
+            }
             const lastError = error instanceof Error ? error : new Error(String(error))
             const isAuthError =
               error instanceof UnauthorizedError || (authProvider && lastError.message.includes("OAuth"))
@@ -336,6 +374,7 @@ export const layer = Layer.effect(
           }),
         )
         if (result) return { client: result.client, status: { status: "connected" } as Status }
+        if (control?.isCancelled()) break
         // If this was an auth error, stop trying other transports
         if (lastStatus?.status === "needs_auth" || lastStatus?.status === "needs_client_registration") break
       }
@@ -379,27 +418,36 @@ export const layer = Layer.effect(
     })
 
     const create = Effect.fn("MCP.create")(
-      function* (key: string, mcp: ConfigMCPV1.Info) {
-        if (mcp.enabled === false) {
+      function* (key: string, mcp: ConfigMCPV1.Info, control?: ConnectControl) {
+        if (mcp.enabled === false || control?.isCancelled()) {
           return DISABLED_RESULT
         }
 
         const { client: mcpClient, status } =
           mcp.type === "remote"
-            ? yield* connectRemote(key, mcp as ConfigMCPV1.Info & { type: "remote" })
+            ? yield* connectRemote(key, mcp as ConfigMCPV1.Info & { type: "remote" }, control)
             : yield* connectLocal(key, mcp as ConfigMCPV1.Info & { type: "local" })
 
         if (!mcpClient) {
-          if (status.status !== "connected" && status.status !== "disabled") {
+          if (!control?.isCancelled() && status.status !== "connected" && status.status !== "disabled") {
             yield* Effect.logWarning("server unavailable", { key, type: mcp.type, status: status.status })
           }
           return { status } satisfies CreateResult
+        }
+
+        if (control?.isCancelled()) {
+          yield* Effect.tryPromise(() => mcpClient.close()).pipe(Effect.ignore)
+          return DISABLED_RESULT
         }
 
         return yield* Effect.gen(function* () {
           const listed = mcpClient.getServerCapabilities()?.tools ? yield* McpCatalog.defs(mcpClient, mcp.timeout) : []
           if (!listed) {
             return yield* Effect.fail(new Error("Failed to get tools"))
+          }
+          if (control?.isCancelled()) {
+            yield* Effect.tryPromise(() => mcpClient.close()).pipe(Effect.ignore)
+            return DISABLED_RESULT
           }
           return { mcpClient, status, defs: listed } satisfies CreateResult
         }).pipe(
@@ -590,9 +638,20 @@ export const layer = Layer.effect(
       return s.clients
     })
 
-    const createAndStore = Effect.fn("MCP.createAndStore")(function* (name: string, mcp: ConfigMCPV1.Info) {
+    const createAndStore = Effect.fn("MCP.createAndStore")(function* (
+      name: string,
+      mcp: ConfigMCPV1.Info,
+      control?: ConnectControl,
+    ) {
       const s = yield* InstanceState.get(state)
-      const result = yield* create(name, mcp)
+      const result = yield* create(name, mcp, control)
+
+      if (control?.isCancelled()) {
+        if (result.mcpClient) {
+          yield* Effect.tryPromise(() => result.mcpClient!.close()).pipe(Effect.ignore)
+        }
+        return s.status[name] ?? { status: "disabled" as const }
+      }
 
       s.status[name] = result.status
       if (!result.mcpClient) {
@@ -662,6 +721,7 @@ export const layer = Layer.effect(
           closedSessionSeqs.set(sessionKey, serverCloseSeq)
         }
         serverClosedDirs.add(directory)
+        cancelActiveAdds()
         return
       }
       if (version?.epoch !== undefined && version.epoch !== epoch) return
@@ -672,6 +732,7 @@ export const layer = Layer.effect(
       }
       serverClosedSessions.add(sessionKey)
       serverClosedDirs.add(directory)
+      cancelActiveAdds()
     })
 
     const add = Effect.fn("MCP.add")(function* (name: string, mcp: ConfigMCPV1.Info, version?: AddVersion) {
@@ -703,6 +764,7 @@ export const layer = Layer.effect(
       } else {
         addVersions.set(key, Math.max(addVersions.get(key) ?? 0, nextSeq()))
       }
+      cancelActiveAdds()
       return yield* mcpLocks.withLock(key)(
         Effect.gen(function* () {
           const s = yield* InstanceState.get(state)
@@ -711,22 +773,50 @@ export const layer = Layer.effect(
           if (version && isStaleVersion(key, sessionKey, version, false)) {
             return { status: s.status }
           }
+          const isCancelled = () =>
+            Boolean(checkVersionRejection(directory, key, sessionKey, version)) ||
+            Boolean(version && isStaleVersion(key, sessionKey, version, false))
+          let currentTransport: Transport | undefined
+          const activeEntry = {
+            isCancelled,
+            abort: () => {
+              const transport = currentTransport
+              currentTransport = undefined
+              if (transport) void transport.close().catch(() => undefined)
+            },
+          }
+          const control: ConnectControl = {
+            isCancelled,
+            setTransport: (transport) => {
+              currentTransport = transport
+              if (transport && isCancelled()) activeEntry.abort()
+            },
+          }
+          activeAdds.add(activeEntry)
           const prevConfig = s.config[name]
+          const prevStatus = s.status[name]
+          const prevClient = s.clients[name]
           s.config[name] = mcp
-          yield* createAndStore(name, mcp)
-          const closedDuringConnect =
-            version?.kind === "server"
-              ? sessionKey && (closedSessionSeqs.get(sessionKey) ?? -1) >= version.seq
-              : sessionKey
-                ? serverClosedSessions.has(sessionKey) ||
-                  (version?.kind === "legacy" && (legacyClosedSessionSeqs.get(sessionKey) ?? -1) >= version.seq)
-                : serverClosedDirs.has(directory)
-          if (closedDuringConnect) {
-            yield* closeClient(s, name)
-            delete s.clients[name]
+          yield* createAndStore(name, mcp, control).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                activeAdds.delete(activeEntry)
+                currentTransport = undefined
+              }),
+            ),
+          )
+          if (isCancelled()) {
+            if (s.clients[name] !== prevClient) {
+              yield* closeClient(s, name)
+              delete s.clients[name]
+            }
             if (prevConfig !== undefined) {
               s.config[name] = prevConfig
-              s.status[name] = { status: "disabled" }
+              if (s.clients[name] === prevClient && prevClient !== undefined && prevStatus !== undefined) {
+                s.status[name] = prevStatus
+              } else {
+                s.status[name] = { status: "disabled" }
+              }
             } else {
               delete s.config[name]
               delete s.status[name]
