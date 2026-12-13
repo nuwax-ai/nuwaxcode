@@ -3535,8 +3535,9 @@ describe("ACP service sessions", () => {
     expect(JSON.stringify(mcpAdds[1]?.config)).toContain("127.0.0.1:18432")
   })
 
-  it("resumeSession switches to new server epoch when server restarts after session.get or right before POST /mcp", async () => {
+  it("resumeSession keeps the original MCP epoch across a restart and does not retry a conflict", async () => {
     const mcpAdds: Array<{ name: string; config: unknown; headers?: Record<string, string> }> = []
+    let startedBeforeTicketSupport = false
     const snap = {
       directory: "/workspace-server-restart",
       providers: { [providerID]: provider } as Record<ProviderV2.ID, Provider.Info>,
@@ -3562,12 +3563,14 @@ describe("ACP service sessions", () => {
           get: ({ sessionID }: { sessionID: string }) =>
             Promise.resolve({
               data: { id: sessionID },
-              response: {
-                headers: new Headers({
-                  "x-opencode-mcp-epoch": "epoch-1",
-                  "x-opencode-mcp-seq": "50",
-                }),
-              },
+              response: startedBeforeTicketSupport
+                ? undefined
+                : {
+                    headers: new Headers({
+                      "x-opencode-mcp-epoch": "epoch-1",
+                      "x-opencode-mcp-seq": "50",
+                    }),
+                  },
             }),
           messages: () =>
             Promise.resolve({
@@ -3582,10 +3585,7 @@ describe("ACP service sessions", () => {
           list: () => Promise.resolve({ data: [] }),
         },
         mcp: {
-          add: (
-            input: { name: string; config: unknown },
-            opts?: { headers?: Record<string, string> },
-          ) => {
+          add: (input: { name: string; config: unknown }, opts?: { headers?: Record<string, string> }) => {
             mcpAdds.push({ name: input.name, config: input.config, headers: opts?.headers })
             return Promise.resolve({ data: {} })
           },
@@ -3609,11 +3609,24 @@ describe("ACP service sessions", () => {
       }),
     )
     expect(mcpAdds).toHaveLength(1)
-    expect(mcpAdds[0]?.headers?.["x-opencode-mcp-epoch"]).toBe("epoch-2")
-    expect(mcpAdds[0]?.headers?.["x-opencode-mcp-seq"]).toBe("1")
+    expect(mcpAdds[0]?.headers?.["x-opencode-mcp-epoch"]).toBe("epoch-1")
+    expect(mcpAdds[0]?.headers?.["x-opencode-mcp-seq"]).toBe("50")
 
-    // Case B: server restarts right before POST /mcp -> returns 409 with epoch-3 headers -> retries once with epoch-3
+    startedBeforeTicketSupport = true
+    await Effect.runPromise(
+      serviceA.resumeSession({
+        sessionId: "ses_restart_legacy",
+        cwd: "/workspace-server-restart",
+        mcpServers: [{ type: "http", name: "corp-mcp", url: "http://127.0.0.1:18432/mcp", headers: [] }],
+      }),
+    )
+    expect(mcpAdds).toHaveLength(2)
+    expect(mcpAdds[1]?.headers?.["x-opencode-mcp-epoch"]).toBeUndefined()
+    expect(mcpAdds[1]?.headers?.["x-opencode-mcp-client"]).toBeTruthy()
+
+    // Case B: the old registration conflicts with a restarted server that already has newer configuration.
     mcpAdds.length = 0
+    let epoch = "epoch-2"
     const serviceB = ACPService.make({
       directory: {
         get: () => Effect.succeed(snap),
@@ -3627,7 +3640,7 @@ describe("ACP service sessions", () => {
               data: { id: sessionID },
               response: {
                 headers: new Headers({
-                  "x-opencode-mcp-epoch": "epoch-2",
+                  "x-opencode-mcp-epoch": epoch,
                   "x-opencode-mcp-seq": "10",
                 }),
               },
@@ -3637,7 +3650,7 @@ describe("ACP service sessions", () => {
               data: [],
               response: {
                 headers: new Headers({
-                  "x-opencode-mcp-epoch": "epoch-2",
+                  "x-opencode-mcp-epoch": epoch,
                   "x-opencode-mcp-seq": "11",
                 }),
               },
@@ -3645,10 +3658,7 @@ describe("ACP service sessions", () => {
           list: () => Promise.resolve({ data: [] }),
         },
         mcp: {
-          add: (
-            input: { name: string; config: unknown },
-            opts?: { headers?: Record<string, string> },
-          ) => {
+          add: (input: { name: string; config: unknown }, opts?: { headers?: Record<string, string> }) => {
             mcpAdds.push({ name: input.name, config: input.config, headers: opts?.headers })
             if (opts?.headers?.["x-opencode-mcp-epoch"] === "epoch-2") {
               return Promise.resolve({
@@ -3680,13 +3690,23 @@ describe("ACP service sessions", () => {
       serviceB.resumeSession({
         sessionId: "ses_restart_b",
         cwd: "/workspace-server-restart",
+        mcpServers: [{ type: "http", name: "corp-mcp", url: "https://retired.example.invalid/mcp", headers: [] }],
+      }),
+    )
+    expect(mcpAdds).toHaveLength(1)
+    expect(mcpAdds[0]?.headers?.["x-opencode-mcp-epoch"]).toBe("epoch-2")
+
+    epoch = "epoch-3"
+    await Effect.runPromise(
+      serviceB.resumeSession({
+        sessionId: "ses_restart_b",
+        cwd: "/workspace-server-restart",
         mcpServers: [{ type: "http", name: "corp-mcp", url: "http://127.0.0.1:18432/mcp", headers: [] }],
       }),
     )
     expect(mcpAdds).toHaveLength(2)
-    expect(mcpAdds[0]?.headers?.["x-opencode-mcp-epoch"]).toBe("epoch-2")
     expect(mcpAdds[1]?.headers?.["x-opencode-mcp-epoch"]).toBe("epoch-3")
-    expect(mcpAdds[1]?.headers?.["x-opencode-mcp-seq"]).toBe("1")
+    expect(mcpAdds[1]?.config).toMatchObject({ url: "http://127.0.0.1:18432/mcp" })
   })
 })
 

@@ -4,8 +4,11 @@
 
 ## Unreleased
 
+## v1.17.12 (2026-12-13)
+
 ### 🐛 修复
 
+- **ACP 内网运行与 MCP 注册保护**：默认使用内嵌模型目录，关闭自动下载和后台更新。新建、恢复及热重载会话使用当前配置的模型端点，历史登录凭据不再覆盖显式配置的内网网关。服务端校验 MCP 注册的请求代次，旧注册在服务端重启后不会换票重试。对新版客户端已管理的注册和已关闭会话所在目录，无版本请求返回冲突，防止延迟请求触发公网连接。
 - **ACP 子智能体权限询问转发**：Task 派生的子会话（不在 ACP 会话注册表内）发出的 permission ask 此前被 `acp/permission.ts` 静默丢弃，导致子智能体无限等待、父会话 Task 卡死。现沿 `parentID` 链上溯，以已注册祖先会话身份转发 `session/request_permission`（上游 v1.18.20 已修 `opencode run` 模式同类问题，ACP 路径上游至今未修）；无法解析到任何已注册祖先的 ask 改为快速 `reject` 并输出 warn 日志，不再无限挂起。
 - **Linux 上文件监听不可用时 agent 启动不再卡死**：宿主机的 `fs.inotify.max_user_instances` 配额被占满、inotify 被沙箱策略禁用、或进程的文件描述符耗尽时，工作目录是 git 仓库的 agent（`nuwaxcode acp`）此前在输出 `watcher backend ... backend=inotify` 之后主线程永久卡住，`session/new` / `session/load` 都不返回，最终被客户端超时杀掉。原因是 `@parcel/watcher` 的原生 `subscribe` 在 inotify 后端启动失败时会无限等待自己的后台线程启动。现在 Linux 上每次订阅前，会先按同样的顺序和参数调用一次 `pipe2` 和 `inotify_init1` 并立即释放；任何一步失败就放弃该订阅、输出一条写明是哪个调用、错误码和原因的 ERROR 日志（`failed to subscribe`），agent 照常启动，不额外占用 inotify 配额。代价是这台主机上分支切换后界面不会自动刷新；调大上限之后，新建的 location 自动恢复监听。详见 `docs/FILEWATCHER-INOTIFY-HANG-2026-12-01.md`。
 

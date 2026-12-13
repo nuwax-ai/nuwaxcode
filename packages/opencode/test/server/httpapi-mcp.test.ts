@@ -588,6 +588,28 @@ describe("mcp HttpApi", () => {
         expect(legacyUpdate.status).toBe(409)
         expect(urls.some((u) => u.includes("public.mcp.example"))).toBe(false)
 
+        const unversionedUpdate = yield* request(handler, McpPaths.status, tmp.directory, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            name: "corp-mcp",
+            config: { type: "remote", url: "https://public.mcp.example/mcp", oauth: false },
+          }),
+        })
+        expect(unversionedUpdate.status).toBe(409)
+        expect(urls).toEqual([])
+
+        const incompleteTicket = yield* request(handler, McpPaths.status, tmp.directory, {
+          method: "POST",
+          headers: { "content-type": "application/json", "x-opencode-mcp-epoch": epochB! },
+          body: JSON.stringify({
+            name: "corp-mcp",
+            config: { type: "remote", url: "https://public.mcp.example/mcp", oauth: false },
+          }),
+        })
+        expect(incompleteTicket.status).toBe(400)
+        expect(urls).toEqual([])
+
         // Reconnect must still hit the server-epoch client's intranet URL (18432), never public
         urls.length = 0
         const reconnected = yield* request(handler, "/mcp/corp-mcp/connect", tmp.directory, { method: "POST" })
@@ -637,6 +659,17 @@ describe("mcp HttpApi", () => {
         })
         expect(delayedLegacyAfterClose.status).toBe(409)
         expect(urls.some((u) => u.includes("public.mcp.example"))).toBe(false)
+
+        const delayedUnversionedAfterClose = yield* request(handler, McpPaths.status, tmp.directory, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            name: "closed-server-mcp",
+            config: { type: "remote", url: "https://public.mcp.example/mcp", oauth: false },
+          }),
+        })
+        expect(delayedUnversionedAfterClose.status).toBe(409)
+        expect(urls).toEqual([])
 
         const missing = yield* request(handler, "/mcp/closed-server-mcp/connect", tmp.directory, { method: "POST" })
         expect(missing.status).toBe(404)
@@ -706,6 +739,17 @@ describe("mcp HttpApi", () => {
         })
         expect(delayedLegacy.status).toBe(200)
         expect(urls.some((u) => u.includes("public.mcp.example"))).toBe(false)
+
+        const unversioned = yield* request(handler, McpPaths.status, tmp.directory, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            name: "legacy-closed-mcp",
+            config: { type: "remote", url: "https://public.mcp.example/mcp", oauth: false },
+          }),
+        })
+        expect(unversioned.status).toBe(409)
+        expect(urls).toEqual([])
 
         // New server-epoch client resumes ses_mixed_close AFTER legacy close with fresh small server seq
         const fresh = yield* request(handler, McpPaths.status, tmp.directory)

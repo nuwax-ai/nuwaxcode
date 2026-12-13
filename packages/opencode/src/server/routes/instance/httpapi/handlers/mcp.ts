@@ -21,7 +21,7 @@ export const mcpHandlers = HttpApiBuilder.group(InstanceHttpApi, "mcp", (handler
       const clientRaw = req.headers["x-opencode-mcp-client"]
       const clientId = typeof clientRaw === "string" && clientRaw !== "" ? clientRaw : undefined
       const seqRaw = req.headers["x-opencode-mcp-seq"]
-      const seq = seqRaw !== undefined ? Number(seqRaw) : NaN
+      const seq = seqRaw?.trim() ? Number(seqRaw) : NaN
       const sessionRaw = req.headers["x-opencode-mcp-session"]
       const sessionId = typeof sessionRaw === "string" && sessionRaw !== "" ? sessionRaw : undefined
       const version: MCP.AddVersion | undefined =
@@ -32,13 +32,16 @@ export const mcpHandlers = HttpApiBuilder.group(InstanceHttpApi, "mcp", (handler
               ? { kind: "legacy", clientId, seq, ...(sessionId ? { sessionId } : {}) }
               : undefined
           : undefined
+      if (!version && [epochRaw, clientRaw, seqRaw, sessionRaw].some((value) => value !== undefined)) {
+        return yield* new HttpApiError.BadRequest({})
+      }
       const outcome = yield* mcp.add(ctx.payload.name, ctx.payload.config, version)
       if (outcome.rejected) {
         return yield* new ConflictError({
           message:
             outcome.rejected === "epoch_mismatch"
-              ? "MCP server epoch mismatch; retry with fresh server epoch"
-              : "Legacy MCP update rejected after server-epoch update or session close",
+              ? "MCP server restarted; start a new ACP session operation to register MCP servers"
+              : "MCP update without a server ticket rejected after server-epoch update or session close",
           resource: ctx.payload.name,
         })
       }

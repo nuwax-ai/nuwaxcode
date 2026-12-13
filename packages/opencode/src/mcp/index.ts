@@ -608,9 +608,9 @@ export const layer = Layer.effect(
       directory: string,
       key: string,
       sessionKey: string | undefined,
-      version: AddVersion,
+      version?: AddVersion,
     ): AddRejection | undefined => {
-      if (version.kind === "server") {
+      if (version?.kind === "server") {
         return version.epoch !== epoch ? "epoch_mismatch" : undefined
       }
       if (serverEpochKeys.has(key)) return "legacy_unorderable"
@@ -661,6 +661,7 @@ export const layer = Layer.effect(
         if (currentServer === undefined || serverCloseSeq > currentServer) {
           closedSessionSeqs.set(sessionKey, serverCloseSeq)
         }
+        serverClosedDirs.add(directory)
         return
       }
       if (version?.epoch !== undefined && version.epoch !== epoch) return
@@ -677,12 +678,12 @@ export const layer = Layer.effect(
       const directory = yield* InstanceState.directory
       const key = `${directory}\u0000${name}`
       const sessionKey = version?.sessionId ? `${directory}\u0000${version.sessionId}` : undefined
+      const rejected = checkVersionRejection(directory, key, sessionKey, version)
+      if (rejected) {
+        const s = yield* InstanceState.get(state)
+        return { status: s.status, rejected }
+      }
       if (version) {
-        const rejected = checkVersionRejection(directory, key, sessionKey, version)
-        if (rejected) {
-          const s = yield* InstanceState.get(state)
-          return { status: s.status, rejected }
-        }
         if (isStaleVersion(key, sessionKey, version, true)) {
           const s = yield* InstanceState.get(state)
           return { status: s.status }
@@ -705,26 +706,21 @@ export const layer = Layer.effect(
       return yield* mcpLocks.withLock(key)(
         Effect.gen(function* () {
           const s = yield* InstanceState.get(state)
-          if (version) {
-            const rejected = checkVersionRejection(directory, key, sessionKey, version)
-            if (rejected) {
-              return { status: s.status, rejected }
-            }
-            if (isStaleVersion(key, sessionKey, version, false)) {
-              return { status: s.status }
-            }
+          const rejected = checkVersionRejection(directory, key, sessionKey, version)
+          if (rejected) return { status: s.status, rejected }
+          if (version && isStaleVersion(key, sessionKey, version, false)) {
+            return { status: s.status }
           }
           const prevConfig = s.config[name]
           s.config[name] = mcp
           yield* createAndStore(name, mcp)
           const closedDuringConnect =
-            version &&
-            ((version.kind === "server" && sessionKey && (closedSessionSeqs.get(sessionKey) ?? -1) >= version.seq) ||
-              (version.kind === "legacy" &&
-                ((sessionKey &&
-                  ((legacyClosedSessionSeqs.get(sessionKey) ?? -1) >= version.seq ||
-                    serverClosedSessions.has(sessionKey))) ||
-                  (!sessionKey && serverClosedDirs.has(directory)))))
+            version?.kind === "server"
+              ? sessionKey && (closedSessionSeqs.get(sessionKey) ?? -1) >= version.seq
+              : sessionKey
+                ? serverClosedSessions.has(sessionKey) ||
+                  (version?.kind === "legacy" && (legacyClosedSessionSeqs.get(sessionKey) ?? -1) >= version.seq)
+                : serverClosedDirs.has(directory)
           if (closedDuringConnect) {
             yield* closeClient(s, name)
             delete s.clients[name]

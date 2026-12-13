@@ -95,9 +95,8 @@ function earliestMcpTicket(tickets: ReadonlyArray<McpServerTicket | undefined>):
   let best: McpServerTicket | undefined
   for (const ticket of tickets) {
     if (!ticket) continue
-    // If the server restarted mid-operation (epoch changed), switch to the newer server epoch;
-    // within the same epoch, keep the earliest ticket so initiation order is preserved.
-    if (!best || ticket.epoch !== best.epoch || ticket.seq < best.seq) {
+    // Keep the operation in the epoch in which it began, even if later reads reach a restarted server.
+    if (!best || (ticket.epoch === best.epoch && ticket.seq < best.seq)) {
       best = ticket
     }
   }
@@ -469,16 +468,11 @@ export function make(input: {
         () => input.sdk.session.get({ directory: params.cwd, sessionID: params.sessionId }, { throwOnError: true }),
         "session",
       )
-      const messagesRes = yield* requestWithTicket(
+      const ticket = earliestMcpTicket([snapshotTickets.get(initialLoaded.snapshot), sessionGet.ticket])
+      const messages = yield* request(
         () => input.sdk.session.messages({ directory: params.cwd, sessionID: params.sessionId }, { throwOnError: true }),
         "session",
       )
-      const messages = messagesRes.data
-      const ticket = earliestMcpTicket([
-        snapshotTickets.get(initialLoaded.snapshot),
-        sessionGet.ticket,
-        messagesRes.ticket,
-      ])
       const restored = restoreFromMessages(messages.map((item) => item.info))
       const latestLoaded = yield* loadDirectorySnapshot(params.cwd)
       const { state, snapshot, stateSuperseded, mcpSuperseded, mcpOpSeq } = yield* restoreSessionState({
@@ -571,7 +565,8 @@ export function make(input: {
         () => input.sdk.session.get({ directory: params.cwd, sessionID: params.sessionId }, { throwOnError: true }),
         "session",
       )
-      const messagesRes = yield* requestWithTicket(
+      const ticket = earliestMcpTicket([snapshotTickets.get(initialLoaded.snapshot), sessionGet.ticket])
+      const messages = yield* request(
         () =>
           input.sdk.session.messages(
             { directory: params.cwd, sessionID: params.sessionId, limit: 20 },
@@ -579,12 +574,6 @@ export function make(input: {
           ),
         "session",
       )
-      const messages = messagesRes.data
-      const ticket = earliestMcpTicket([
-        snapshotTickets.get(initialLoaded.snapshot),
-        sessionGet.ticket,
-        messagesRes.ticket,
-      ])
       const restored = restoreFromMessages(messages.map((item) => item.info))
       const latestLoaded = yield* loadDirectorySnapshot(params.cwd)
       const { state, snapshot, stateSuperseded, mcpSuperseded, mcpOpSeq } = yield* restoreSessionState({
@@ -698,9 +687,10 @@ export function make(input: {
       "session",
     )
     const forked = forkedRes.data
+    const ticket = earliestMcpTicket([snapshotTickets.get(initialLoaded.snapshot), forkedRes.ticket])
     const { token, release } = trackInFlightSessionOp(forked.id)
     return yield* Effect.gen(function* () {
-      const messagesRes = yield* requestWithTicket(
+      const messages = yield* request(
         () =>
           input.sdk.session.messages(
             { directory: params.cwd, sessionID: forked.id, limit: 20 },
@@ -708,12 +698,6 @@ export function make(input: {
           ),
         "session",
       )
-      const messages = messagesRes.data
-      const ticket = earliestMcpTicket([
-        snapshotTickets.get(initialLoaded.snapshot),
-        forkedRes.ticket,
-        messagesRes.ticket,
-      ])
       const restored = restoreFromMessages(messages.map((item) => item.info))
       const latestLoaded = yield* loadDirectorySnapshot(params.cwd)
       const { state, snapshot, stateSuperseded, mcpSuperseded, mcpOpSeq } = yield* restoreSessionState({
@@ -1525,55 +1509,34 @@ function registerMcpServers(
     deduped.set(server.name, { server, config: mcpConfig(server) })
   }
   const entries = Array.from(deduped.values())
-  const buildHeaders = (ticket?: McpServerTicket) =>
-    mcpVersion
-      ? {
-          ...(ticket ? { "x-opencode-mcp-epoch": ticket.epoch } : {}),
-          "x-opencode-mcp-client": mcpVersion.clientId,
-          "x-opencode-mcp-seq": String(ticket ? ticket.seq : mcpVersion.seq),
-          "x-opencode-mcp-session": sessionId,
-        }
-      : undefined
+  const ticket = mcpVersion?.ticket
+  const headers = mcpVersion
+    ? {
+        ...(ticket ? { "x-opencode-mcp-epoch": ticket.epoch } : {}),
+        "x-opencode-mcp-client": mcpVersion.clientId,
+        "x-opencode-mcp-seq": String(ticket?.seq ?? mcpVersion.seq),
+        "x-opencode-mcp-session": sessionId,
+      }
+    : undefined
 
   return Effect.all(
     entries.map((entry) =>
       Effect.suspend(() => {
         if (isStale?.()) return Effect.void
         onDispatch?.()
-        const initialTicket = mcpVersion?.ticket
-        const send = (ticket?: McpServerTicket) => {
-          const headers = buildHeaders(ticket)
-          return sdk.mcp.add(
-            {
-              directory,
-              name: entry.server.name,
-              config: entry.config,
-            },
-            {
-              throwOnError: false,
-              ...(headers ? { headers } : {}),
-            },
-          )
-        }
-        return Effect.tryPromise({
-          try: async () => {
-            const result = await send(initialTicket)
-            if (isSdkResponse(result) && result.error) {
-              const status = (result as { response?: { status?: number } }).response?.status
-              const retryTicket = extractMcpTicket(result)
-              if (
-                status === 409 &&
-                initialTicket &&
-                retryTicket &&
-                retryTicket.epoch !== initialTicket.epoch &&
-                !isStale?.()
-              ) {
-                await send(retryTicket)
-              }
-            }
-          },
-          catch: (error) => fromUnknownError(error, "mcp"),
-        }).pipe(Effect.ignore)
+        return request(
+          () =>
+            sdk.mcp.add(
+              { directory, name: entry.server.name, config: entry.config },
+              { throwOnError: true, ...(headers ? { headers } : {}) },
+            ),
+          "mcp",
+        ).pipe(
+          Effect.asVoid,
+          Effect.catch((error) =>
+            Effect.logWarning("ACP MCP registration failed", { sessionId, name: entry.server.name, error }),
+          ),
+        )
       }),
     ),
     { concurrency: "unbounded" },
