@@ -77,7 +77,12 @@ type McpServerTicket = {
   readonly seq: number
 }
 
-const snapshotTickets = new WeakMap<Directory.Snapshot, McpServerTicket>()
+// "mixed" means the directory snapshot crossed a server restart (responses from
+// different epochs). Such an operation must not register MCP servers: picking
+// either epoch would make the stale operation look newer than it is.
+type McpServerTicketSelection = McpServerTicket | "mixed"
+
+const snapshotTickets = new WeakMap<Directory.Snapshot, McpServerTicketSelection>()
 
 function extractMcpTicket(result: unknown): McpServerTicket | undefined {
   if (!result || typeof result !== "object") return undefined
@@ -91,14 +96,17 @@ function extractMcpTicket(result: unknown): McpServerTicket | undefined {
   return { epoch, seq }
 }
 
-function earliestMcpTicket(tickets: ReadonlyArray<McpServerTicket | undefined>): McpServerTicket | undefined {
+function earliestMcpTicket(
+  tickets: ReadonlyArray<McpServerTicketSelection | undefined>,
+): McpServerTicketSelection | undefined {
   let best: McpServerTicket | undefined
   for (const ticket of tickets) {
     if (!ticket) continue
+    if (ticket === "mixed") return "mixed"
     // Keep the operation in the epoch in which it began, even if later reads reach a restarted server.
-    if (!best || (ticket.epoch === best.epoch && ticket.seq < best.seq)) {
-      best = ticket
-    }
+    if (!best) best = ticket
+    else if (ticket.epoch !== best.epoch) return "mixed"
+    else if (ticket.seq < best.seq) best = ticket
   }
   return best
 }
@@ -296,7 +304,16 @@ export function make(input: {
         return { state, snapshot: previous.snapshot }
       }
       if (loaded.seq < previous.snapshotSeq) {
-        recordSessionSnapshot(sessionId, { snapshot: previous.snapshot, seq: previous.snapshotSeq }, seqs)
+        recordSessionSnapshot(
+          sessionId,
+          { snapshot: previous.snapshot, seq: previous.snapshotSeq },
+          {
+            ...seqs,
+            // Keep the current operation's start sequence: using the stale snapshot's
+            // larger seq here would let later operations look superseded.
+            stateOpSeq: seqs?.stateOpSeq ?? loaded.seq,
+          },
+        )
         return { state, snapshot: previous.snapshot }
       }
     }
@@ -369,7 +386,7 @@ export function make(input: {
         {
           clientId: mcpClientId,
           seq: loaded.seq,
-          ticket: createdRes.ticket ?? snapshotTickets.get(loaded.snapshot),
+          ticket: earliestMcpTicket([snapshotTickets.get(loaded.snapshot), createdRes.ticket]),
         },
         () => isStaleMcpAction(state.id, loaded.seq, token),
         () => mcpSessions.add(state.id),
@@ -1498,7 +1515,7 @@ function registerMcpServers(
   directory: string,
   sessionId: string,
   servers: readonly McpServer[],
-  mcpVersion?: { clientId: string; seq: number; ticket?: McpServerTicket },
+  mcpVersion?: { clientId: string; seq: number; ticket?: McpServerTicketSelection },
   isStale?: () => boolean,
   onDispatch?: () => void,
 ) {
@@ -1510,6 +1527,11 @@ function registerMcpServers(
   }
   const entries = Array.from(deduped.values())
   const ticket = mcpVersion?.ticket
+  if (ticket === "mixed") {
+    return Effect.logWarning("ACP MCP registration skipped because the directory snapshot crossed a server restart", {
+      sessionId,
+    }).pipe(Effect.asVoid)
+  }
   const headers = mcpVersion
     ? {
         ...(ticket ? { "x-opencode-mcp-epoch": ticket.epoch } : {}),

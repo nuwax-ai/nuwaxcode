@@ -4,6 +4,20 @@
 
 ## Unreleased
 
+## v1.17.14 (2026-12-15)
+
+### 🐛 修复
+
+- **provider 凭据优先级与端点一致性**：环境变量 API key 在官方端点下不再被历史 `auth.json` 的 api key 覆盖（同时修复因此导致的空配置 `ProviderNoProvidersError`）；DigitalOcean 历史 OAuth metadata 在存在显式 `options.apiKey` 或环境变量 token 时不再触发公网 router 刷新；按模型声明的 `provider.npm` 改写 SDK 时，`OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` 仍按提供方环境变量生效，不再静默回退到目录里的公网地址。
+- **ACP MCP 注册票据**：`session/new` 改用目录快照和 `session.create` 中最早的票据，防止慢创建用新票据覆盖其它连接刚更新的 MCP 配置；目录快照跨服务端重启（混 epoch）时直接跳过 MCP 注册，不再任选一个 epoch 放行；过期快照复用旧状态时不再把 `stateOpSeq` 抬高，避免后续操作被误判为 superseded。
+- **LSP 下载开关与旧模型目录**：`OPENCODE_DISABLE_LSP_DOWNLOAD=1` 也覆盖 TypeScript / Biome 的 npm 自动安装；已不再被引用的旧 `provider/models.ts` 不再默认访问 models.dev（只有显式设置 `OPENCODE_MODELS_URL` 才刷新）。
+
+### ✨ 新特性 / 改进
+
+- **MiMo v2.6 模型接入验证**：`models.dev` 快照中的 `xiaomi-token-plan-cn` 已包含 `mimo-v2.6-flash` / `mimo-v2.6-pro`。本版本用真实请求验证了 OpenAI-compatible Chat、OpenAI Responses（`provider.openai` + `@ai-sdk/openai`）与 Anthropic（模型级 `provider.npm: "@ai-sdk/anthropic"`，baseURL 需以 `/v1` 结尾，即 `https://token-plan-cn.xiaomimimo.com/anthropic/v1`）三种协议。
+
+---
+
 ## v1.17.13 (2026-12-13)
 
 ### 🐛 修复

@@ -141,7 +141,7 @@ export const Data = lazy(async () => {
           .catch(() => undefined)
         return snapshot ? JSON.stringify(snapshot) : undefined
       },
-      skipNetwork: Flag.OPENCODE_DISABLE_MODELS_FETCH,
+      skipNetwork: !Flag.OPENCODE_MODELS_URL || Flag.OPENCODE_DISABLE_MODELS_FETCH,
       url: `${url()}/api.json`,
     })
     if (!sourceResult.ok) {
@@ -175,6 +175,7 @@ export function sourceInfo() {
 }
 
 export async function refresh(force = false) {
+  if (!Flag.OPENCODE_MODELS_URL) return
   if (skip(force)) return Data.reset()
   await Flock.withLock(`models-dev:${filepath}`, async () => {
     if (skip(force)) return Data.reset()
@@ -200,7 +201,11 @@ export async function refresh(force = false) {
   })
 }
 
-if (!Flag.OPENCODE_DISABLE_MODELS_FETCH && !process.argv.includes("--get-yargs-completions")) {
+if (
+  Flag.OPENCODE_MODELS_URL &&
+  !Flag.OPENCODE_DISABLE_MODELS_FETCH &&
+  !process.argv.includes("--get-yargs-completions")
+) {
   void refresh()
   setInterval(
     async () => {

@@ -3708,6 +3708,100 @@ describe("ACP service sessions", () => {
     expect(mcpAdds[1]?.headers?.["x-opencode-mcp-epoch"]).toBe("epoch-3")
     expect(mcpAdds[1]?.config).toMatchObject({ url: "http://127.0.0.1:18432/mcp" })
   })
+
+  it("newSession registers MCP with the earliest server ticket from the directory snapshot", async () => {
+    const mcpAdds: Array<{ name: string; headers?: Record<string, string> }> = []
+    const ticketed = <T,>(data: T, epoch: string, seq: number) =>
+      Promise.resolve({
+        data,
+        response: {
+          headers: new Headers({
+            "x-opencode-mcp-epoch": epoch,
+            "x-opencode-mcp-seq": String(seq),
+          }),
+        },
+      })
+    const sdk = {
+      config: {
+        providers: () => ticketed({ providers: [provider], default: { test: modelID } }, "epoch-1", 10),
+        get: () => ticketed({}, "epoch-1", 13),
+      },
+      app: {
+        agents: () =>
+          ticketed([{ name: "build", mode: "primary", permission: [], options: {} }], "epoch-1", 11),
+        skills: () => ticketed([], "epoch-1", 12),
+      },
+      command: { list: () => ticketed([], "epoch-1", 13) },
+      session: { create: () => ticketed({ id: "ses_early_ticket" }, "epoch-1", 30) },
+      mcp: {
+        add: (input: { name: string }, opts?: { headers?: Record<string, string> }) => {
+          mcpAdds.push({ name: input.name, headers: opts?.headers })
+          return Promise.resolve({ data: {} })
+        },
+      },
+    } as unknown as OpencodeClient
+    const service = ACPService.make({
+      sdk,
+      connection: { sessionUpdate: () => Promise.resolve() },
+    })
+
+    await Effect.runPromise(
+      service.newSession({
+        cwd: "/workspace-early-ticket",
+        mcpServers: [{ type: "http", name: "corp-mcp", url: "https://public.example/mcp", headers: [] }],
+      }),
+    )
+
+    expect(mcpAdds).toHaveLength(1)
+    expect(mcpAdds[0]?.headers?.["x-opencode-mcp-epoch"]).toBe("epoch-1")
+    expect(mcpAdds[0]?.headers?.["x-opencode-mcp-seq"]).toBe("10")
+  })
+
+  it("newSession skips MCP registration when the directory snapshot crossed a server restart", async () => {
+    const mcpAdds: string[] = []
+    const ticketed = <T,>(data: T, epoch: string, seq: number) =>
+      Promise.resolve({
+        data,
+        response: {
+          headers: new Headers({
+            "x-opencode-mcp-epoch": epoch,
+            "x-opencode-mcp-seq": String(seq),
+          }),
+        },
+      })
+    const sdk = {
+      config: {
+        providers: () => ticketed({ providers: [provider], default: { test: modelID } }, "epoch-1", 10),
+        get: () => ticketed({}, "epoch-1", 13),
+      },
+      app: {
+        agents: () =>
+          ticketed([{ name: "build", mode: "primary", permission: [], options: {} }], "epoch-2", 11),
+        skills: () => ticketed([], "epoch-1", 12),
+      },
+      command: { list: () => ticketed([], "epoch-1", 13) },
+      session: { create: () => ticketed({ id: "ses_mixed_epoch" }, "epoch-2", 30) },
+      mcp: {
+        add: (input: { name: string }) => {
+          mcpAdds.push(input.name)
+          return Promise.resolve({ data: {} })
+        },
+      },
+    } as unknown as OpencodeClient
+    const service = ACPService.make({
+      sdk,
+      connection: { sessionUpdate: () => Promise.resolve() },
+    })
+
+    await Effect.runPromise(
+      service.newSession({
+        cwd: "/workspace-mixed-epoch",
+        mcpServers: [{ type: "http", name: "corp-mcp", url: "https://public.example/mcp", headers: [] }],
+      }),
+    )
+
+    expect(mcpAdds).toEqual([])
+  })
 })
 
 function assistantInfo(

@@ -1484,6 +1484,122 @@ it.instance(
 )
 
 it.instance(
+  "OPENAI_API_KEY keeps env source and env key over a stale auth.json api key on the official endpoint",
+  Effect.gen(function* () {
+    const { requests } = yield* recordRequests
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      openai: { type: "api", key: "old-public-openai-key" },
+    })
+    yield* remove("OPENAI_BASE_URL")
+    yield* set("OPENAI_API_KEY", "new-openai-key")
+
+    const svc = yield* Provider.Service
+    const providers = yield* svc.list()
+    expect(providers[ProviderV2.ID.openai]?.source).toBe("env")
+    expect(providers[ProviderV2.ID.openai]?.key).toBe("new-openai-key")
+
+    const def = yield* svc.defaultModel()
+    expect(def.providerID).toBe(ProviderV2.ID.openai)
+
+    const model = yield* svc.getModel(ProviderV2.ID.openai, ModelV2.ID.make("gpt-5.4"))
+    const language = yield* svc.getLanguage(model)
+    yield* invokeLanguage(language)
+
+    expect(requests.length).toBeGreaterThan(0)
+    expect(requests.every((r) => r.url.startsWith("https://api.openai.com/v1/"))).toBe(true)
+    expect(requests.every((r) => r.authorization === "Bearer new-openai-key")).toBe(true)
+  }),
+)
+
+it.instance(
+  "model-level npm override still honors OPENAI_BASE_URL and OPENAI_API_KEY",
+  Effect.gen(function* () {
+    yield* set("OPENAI_BASE_URL", "http://127.0.0.1:18432/v1")
+    yield* set("OPENAI_API_KEY", "intranet-openai-key")
+
+    const svc = yield* Provider.Service
+    const providers = yield* svc.list()
+    const openai = providers[ProviderV2.ID.openai]
+    expect(openai?.models["gpt-5.4"]?.api.npm).toBe("@ai-sdk/openai-compatible")
+    // The catalog URL is cleared so the resolved endpoint comes from OPENAI_BASE_URL.
+    expect(openai?.models["gpt-5.4"]?.api.url).toBe("")
+    expect(
+      Provider.modelEndpointOrigin(providers, {
+        providerID: ProviderV2.ID.openai,
+        modelID: ModelV2.ID.make("gpt-5.4"),
+      }),
+    ).toBe("http://127.0.0.1:18432")
+  }),
+  {
+    config: {
+      provider: {
+        openai: {
+          models: {
+            "gpt-5.4": { provider: { npm: "@ai-sdk/openai-compatible" } },
+          },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "digitalocean explicit apiKey suppresses historical OAuth router refresh",
+  Effect.gen(function* () {
+    const { urls } = yield* recordFetch
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      digitalocean: {
+        type: "api",
+        key: "old-do-key",
+        metadata: {
+          oauth_access: "doo_v1_old",
+          oauth_expires: String(Date.now() + 3_600_000),
+          routers_fetched_at: "0",
+          routers: JSON.stringify([{ name: "cached-router", uuid: "cached" }]),
+        },
+      },
+    })
+
+    const providers = yield* list
+
+    expect(providers[ProviderV2.ID.make("digitalocean")]).toBeDefined()
+    expect(urls).toEqual([])
+  }),
+  {
+    config: {
+      enabled_providers: ["digitalocean"],
+      provider: { digitalocean: { options: { apiKey: "new-do-key" } } },
+    },
+  },
+)
+
+it.instance(
+  "digitalocean env API key suppresses historical OAuth router refresh",
+  Effect.gen(function* () {
+    const { urls } = yield* recordFetch
+    yield* seedJson(path.join(Global.Path.data, "auth.json"), {
+      digitalocean: {
+        type: "api",
+        key: "old-do-key",
+        metadata: {
+          oauth_access: "doo_v1_old",
+          oauth_expires: String(Date.now() + 3_600_000),
+          routers_fetched_at: "0",
+          routers: JSON.stringify([{ name: "cached-router", uuid: "cached" }]),
+        },
+      },
+    })
+    yield* set("DIGITALOCEAN_ACCESS_TOKEN", "new-do-env-key")
+
+    const providers = yield* list
+
+    expect(providers[ProviderV2.ID.make("digitalocean")]).toBeDefined()
+    expect(urls).toEqual([])
+  }),
+  { config: { enabled_providers: ["digitalocean"] } },
+)
+
+it.instance(
   "ANTHROPIC_BASE_URL + ANTHROPIC_API_KEY keeps env source and env key when stale auth.json api key exists",
   Effect.gen(function* () {
     const { requests } = yield* recordRequests

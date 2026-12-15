@@ -285,6 +285,15 @@ export async function DigitalOceanAuthPlugin(input: PluginInput): Promise<Hooks>
       id: "digitalocean",
       async models(provider, ctx) {
         const baseModels = provider.models
+        // Explicit provider credentials/endpoints win over historical OAuth router metadata.
+        if (typeof provider.options?.apiKey === "string" && provider.options.apiKey !== "") return baseModels
+        if (
+          typeof provider.options?.baseURL === "string" &&
+          provider.options.baseURL !== "" &&
+          provider.options.baseURL !== DO_INFERENCE_BASE
+        ) {
+          return baseModels
+        }
         if (ctx.auth?.type !== "api") return baseModels
 
         const metadata = ctx.auth.metadata ?? {}

@@ -35,7 +35,11 @@ export interface Interface {
       }[]
     },
   ) => Effect.Effect<void, EffectFlock.LockError | InstallFailedError>
-  readonly which: (pkg: string, bin?: string) => Effect.Effect<Option.Option<string>>
+  readonly which: (
+    pkg: string,
+    bin?: string,
+    options?: { readOnly?: boolean },
+  ) => Effect.Effect<Option.Option<string>>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Npm") {}
@@ -194,7 +198,11 @@ export const layer = Layer.effect(
       return
     }, Effect.scoped)
 
-    const which = Effect.fn("Npm.which")(function* (pkg: string, bin?: string) {
+    const which = Effect.fn("Npm.which")(function* (
+      pkg: string,
+      bin?: string,
+      options?: { readOnly?: boolean },
+    ) {
       const dir = directory(pkg)
       const binDir = path.join(dir, "node_modules", ".bin")
 
@@ -229,6 +237,8 @@ export const layer = Layer.effect(
         if (Option.isSome(bin)) {
           return Option.some(path.join(binDir, bin.value))
         }
+
+        if (options?.readOnly) return Option.none<string>()
 
         yield* fs.remove(path.join(dir, "package-lock.json")).pipe(Effect.orElseSucceed(() => {}))
 

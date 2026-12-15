@@ -119,3 +119,17 @@ describe("Npm.install", () => {
     expect(auditFlags).toEqual([{ ctor: false, reify: false }])
   })
 })
+
+describe("Npm.which", () => {
+  test("readOnly lookup does not install a missing package", async () => {
+    await using tmp = await tmpdir()
+    const cache = path.join(tmp.path, "cache")
+    const result = await Effect.gen(function* () {
+      const npm = yield* Npm.Service
+      return yield* npm.which("missing-package-for-readonly-test", undefined, { readOnly: true })
+    }).pipe(Effect.scoped, Effect.provide(npmLayer(cache)), Effect.runPromise)
+
+    expect(Option.isNone(result)).toBe(true)
+    await expect(fs.stat(path.join(cache, "packages", "missing-package-for-readonly-test"))).rejects.toThrow()
+  })
+})

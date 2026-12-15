@@ -1290,15 +1290,17 @@ export function envBaseURL(
   envs: Record<string, string | undefined> = process.env,
   npm?: string,
 ): string | undefined {
+  // Known provider IDs are authoritative for their env vars. This keeps the
+  // gating (which may not know a model-level npm override) and runtime
+  // resolution on the same endpoint even when a model changes SDK package.
+  if (providerID === "openai") return envs["OPENAI_BASE_URL"] || undefined
+  if (providerID === "anthropic") return envs["ANTHROPIC_BASE_URL"] || undefined
+  if (providerID === "gitlab") return envs["GITLAB_INSTANCE_URL"] || undefined
   if (npm) {
     if (npm === "@ai-sdk/openai") return envs["OPENAI_BASE_URL"] || undefined
     if (npm === "@ai-sdk/anthropic") return envs["ANTHROPIC_BASE_URL"] || undefined
     if (npm === "gitlab-ai-provider") return envs["GITLAB_INSTANCE_URL"] || undefined
-    return undefined
   }
-  if (providerID === "openai") return envs["OPENAI_BASE_URL"] || undefined
-  if (providerID === "anthropic") return envs["ANTHROPIC_BASE_URL"] || undefined
-  if (providerID === "gitlab") return envs["GITLAB_INSTANCE_URL"] || undefined
   return undefined
 }
 
@@ -1307,15 +1309,14 @@ function envApiKey(
   envs: Record<string, string | undefined>,
   npm?: string,
 ): string | undefined {
+  if (providerID === "openai") return envs["OPENAI_API_KEY"] || undefined
+  if (providerID === "anthropic") return envs["ANTHROPIC_API_KEY"] || undefined
+  if (providerID === "gitlab") return envs["GITLAB_TOKEN"] || undefined
   if (npm) {
     if (npm === "@ai-sdk/openai") return envs["OPENAI_API_KEY"] || undefined
     if (npm === "@ai-sdk/anthropic") return envs["ANTHROPIC_API_KEY"] || undefined
     if (npm === "gitlab-ai-provider") return envs["GITLAB_TOKEN"] || undefined
-    return undefined
   }
-  if (providerID === "openai") return envs["OPENAI_API_KEY"] || undefined
-  if (providerID === "anthropic") return envs["ANTHROPIC_API_KEY"] || undefined
-  if (providerID === "gitlab") return envs["GITLAB_TOKEN"] || undefined
   return undefined
 }
 
@@ -1773,7 +1774,10 @@ export const layer = Layer.effect(
         const allowRemoteDiscovery = (providerID: ProviderV2.ID, stored?: Auth.Info) => {
           if (!configuredProviders.has(providerID)) return false
           const cfgProvider = cfg.provider?.[providerID]
-          if (stored?.type === "oauth" && hasConfiguredOrEnvApiKey(providerID, cfgProvider)) return false
+          // Any explicitly configured or environment API key takes precedence over
+          // historical credentials. Providers such as DigitalOcean store their OAuth
+          // metadata under auth type "api", so this must not depend on stored.type.
+          if (hasConfiguredOrEnvApiKey(providerID, cfgProvider)) return false
           if (isCustomEndpoint(providerID, providerConfiguredEndpoint(cfgProvider, providerID, envs), stored))
             return false
           if (hasCustomModelEndpoint(providerID, cfgProvider, stored)) return false
@@ -1995,13 +1999,10 @@ export const layer = Layer.effect(
             // including SDK-native env keys (GITLAB_TOKEN/OPENAI_API_KEY/ANTHROPIC_API_KEY) when provider.env is omitted
             // or when a model-level npm overrides a different provider-level npm.
             const preserveEnvKey = candidateNpms.some((npm) => {
-              const configuredEndpoint = providerConfiguredEndpoint(cfgProvider, providerID, envs, npm)
-              const catalogApi = modelsDev[providerID]?.api ?? sdkOfficialOrigin(npm)
-              const hasEnvKey = providers[providerID]?.source === "env" || Boolean(envApiKey(providerID, envs, npm))
               return (
-                hasEnvKey &&
-                (isCustomEndpoint(providerID, configuredEndpoint, authInfo, catalogApi) ||
-                  hasCustomModelEndpoint(providerID, cfgProvider, authInfo, catalogApi))
+                providers[providerID]?.source === "env" ||
+                Boolean(envApiKey(providerID, envs, npm)) ||
+                Boolean(envApiKey(providerID, envs))
               )
             })
             if (preserveEnvKey) {
