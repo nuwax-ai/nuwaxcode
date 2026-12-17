@@ -308,7 +308,7 @@ nuwaxcode run "Hello GLM"
 
 ## Token 限制配置 (max_tokens)
 
-您可以通过配置文件覆盖模型输出 Token 上限。未配置 `max_tokens` / `OPENCODE_MAX_TOKENS` 时，实际请求使用模型目录里的 `limit.output` 与 `OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX`（未设置时为 32000）的较小值。
+您可以通过配置文件覆盖模型输出 Token 上限。未配置 `max_tokens` / `OPENCODE_MAX_OUTPUT_TOKENS`（兼容旧名 `OPENCODE_MAX_TOKENS`）时，实际请求使用模型目录里的 `limit.output` 与 `OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX`（未设置时为 32000）的较小值。
 
 ### 示例配置
 
@@ -339,13 +339,14 @@ nuwaxcode run "Hello GLM"
 
 | 环境变量                      | 说明                                        |
 | :---------------------------- | :------------------------------------------ |
-| `OPENCODE_MAX_TOKENS`         | 全局最大 Token 限制 (所有自定义 Provider)   |
-| `OPENCODE_MAX_CONTEXT_TOKENS` | 全局上下文窗口限制 (所有自定义 Provider)    |
+| `OPENCODE_MAX_OUTPUT_TOKENS`  | 全局最大输出 Token 限制（所有模型）         |
+| `OPENCODE_MAX_TOKENS`         | 兼容旧别名；与 `OPENCODE_MAX_OUTPUT_TOKENS` 同时存在时以后者为准 |
+| `OPENCODE_MAX_CONTEXT_TOKENS` | 全局上下文窗口限制（所有模型）               |
 
 **示例：**
 
 ```bash
-export OPENCODE_MAX_TOKENS=12000
+export OPENCODE_MAX_OUTPUT_TOKENS=12000
 nuwaxcode run "hello"
 ```
 
@@ -353,7 +354,6 @@ nuwaxcode run "hello"
 
 ```bash
 export OPENCODE_MAX_CONTEXT_TOKENS=256000
-export OPENCODE_MAX_TOKENS=16384
+export OPENCODE_MAX_OUTPUT_TOKENS=16384
 nuwaxcode acp
 ```
-

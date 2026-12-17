@@ -2711,10 +2711,10 @@ it.instance(
 )
 
 it.instance(
-  "OPENCODE_MAX_CONTEXT_TOKENS and OPENCODE_MAX_TOKENS override model limits",
+  "OPENCODE_MAX_CONTEXT_TOKENS and OPENCODE_MAX_OUTPUT_TOKENS override model limits",
   Effect.gen(function* () {
     yield* set("OPENCODE_MAX_CONTEXT_TOKENS", "256000")
-    yield* set("OPENCODE_MAX_TOKENS", "16384")
+    yield* set("OPENCODE_MAX_OUTPUT_TOKENS", "16384")
 
     const providers = yield* list
     const model = providers[ProviderV2.ID.make("limit-env")].models["model"]

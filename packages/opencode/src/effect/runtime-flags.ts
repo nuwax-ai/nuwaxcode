@@ -49,7 +49,12 @@ export class Service extends ConfigService.Service<Service>()("@opencode/Runtime
   experimentalWorkspaces: enabledByExperimental("OPENCODE_EXPERIMENTAL_WORKSPACES"),
   experimentalIconDiscovery: enabledByExperimental("OPENCODE_EXPERIMENTAL_ICON_DISCOVERY"),
   outputTokenMax: Config.all({
-    configured: positiveInteger("OPENCODE_MAX_TOKENS"),
+    configured: Config.all({
+      preferred: positiveInteger("OPENCODE_MAX_OUTPUT_TOKENS"),
+      legacy: positiveInteger("OPENCODE_MAX_TOKENS"),
+    }).pipe(
+      Config.map(({ preferred, legacy }) => preferred ?? legacy),
+    ),
     experimental: positiveInteger("OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX"),
   }).pipe(
     Config.map(({ configured, experimental }) =>

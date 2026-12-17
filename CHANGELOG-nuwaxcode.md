@@ -4,6 +4,14 @@
 
 ## Unreleased
 
+## v1.17.16 (2026-12-17)
+
+### 🐛 修复
+
+- **输出 token 环境变量命名**：新增 `OPENCODE_MAX_OUTPUT_TOKENS` 明确表示只限制输出 token（`limit.output` / `maxOutputTokens`），保留 `OPENCODE_MAX_TOKENS` 作为兼容别名；两者同时设置时优先 `OPENCODE_MAX_OUTPUT_TOKENS`。`OPENCODE_MAX_CONTEXT_TOKENS` 仍只控制上下文窗口。
+
+---
+
 ## v1.17.15 (2026-12-17)
 
 ### 🐛 修复

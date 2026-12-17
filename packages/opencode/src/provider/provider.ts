@@ -194,7 +194,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
           },
           ...(baseURL ? { baseURL } : {}),
           ...(apiKey ? { apiKey } : {}),
-          ...(env["OPENCODE_MAX_TOKENS"] ? { max_tokens: parseInt(env["OPENCODE_MAX_TOKENS"]!) } : {}),
+          ...(maxOutputTokensEnvValue(env) ? { max_tokens: parseInt(maxOutputTokensEnvValue(env)!) } : {}),
           ...(provider?.options?.max_tokens ? { max_tokens: provider.options.max_tokens } : {}),
           ...(env["OPENCODE_MAX_CONTEXT_TOKENS"]
             ? { max_context_tokens: parseInt(env["OPENCODE_MAX_CONTEXT_TOKENS"]!) }
@@ -268,7 +268,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         options: {
           ...(baseURL ? { baseURL } : {}),
           ...(apiKey ? { apiKey } : {}),
-          ...(env["OPENCODE_MAX_TOKENS"] ? { max_tokens: parseInt(env["OPENCODE_MAX_TOKENS"]!) } : {}),
+          ...(maxOutputTokensEnvValue(env) ? { max_tokens: parseInt(maxOutputTokensEnvValue(env)!) } : {}),
           ...(provider?.options?.max_tokens ? { max_tokens: provider.options.max_tokens } : {}),
           ...(env["OPENCODE_MAX_CONTEXT_TOKENS"]
             ? { max_context_tokens: parseInt(env["OPENCODE_MAX_CONTEXT_TOKENS"]!) }
@@ -1326,6 +1326,10 @@ function tokenLimit(value: unknown): number | undefined {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined
 }
 
+function maxOutputTokensEnvValue(envs: Record<string, string | undefined>): string | undefined {
+  return envs["OPENCODE_MAX_OUTPUT_TOKENS"] || envs["OPENCODE_MAX_TOKENS"] || undefined
+}
+
 export function isCustomEndpoint(
   providerID: string,
   endpoint: string | undefined,
@@ -2168,7 +2172,7 @@ export const layer = Layer.effect(
         // Restore the fork's token-limit overrides after the provider/model merges.
         // Precedence: model options > provider options > env > catalog/config limit.
         const envMaxContextTokens = tokenLimit(envs["OPENCODE_MAX_CONTEXT_TOKENS"])
-        const envMaxTokens = tokenLimit(envs["OPENCODE_MAX_TOKENS"])
+        const envMaxTokens = tokenLimit(maxOutputTokensEnvValue(envs))
         for (const [id, provider] of Object.entries(providers)) {
           // Read provider-level overrides from cfg, not provider.options: custom
           // compatible loaders copy the env values into provider.options, and

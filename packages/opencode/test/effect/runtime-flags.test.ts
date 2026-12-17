@@ -318,6 +318,20 @@ describe("RuntimeFlags", () => {
     }),
   )
 
+  it.effect("outputTokenMax prefers OPENCODE_MAX_OUTPUT_TOKENS over the legacy alias", () =>
+    Effect.gen(function* () {
+      const flags = yield* readFlags.pipe(
+        Effect.provide(
+          fromConfig({
+            OPENCODE_MAX_OUTPUT_TOKENS: "20480",
+            OPENCODE_MAX_TOKENS: "16384",
+          }),
+        ),
+      )
+      expect(flags.outputTokenMax).toBe(20480)
+    }),
+  )
+
   it.effect("outputTokenMax uses the lower of OPENCODE_MAX_TOKENS and the experimental cap", () =>
     Effect.gen(function* () {
       const flags = yield* readFlags.pipe(

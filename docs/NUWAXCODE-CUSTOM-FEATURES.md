@@ -123,7 +123,7 @@
 | `OPENCODE_ENABLE_PARSER_DOWNLOAD` | `packages/core/src/flag/flag.ts` | 默认关闭。开启后 TUI 从 GitHub 下载 tree-sitter 语法用于代码块高亮 |
 | `OPENCODE_ENABLE_RIPGREP_DOWNLOAD` | `packages/core/src/flag/flag.ts` | 默认关闭。开启后机器上没有 `rg` 时从 GitHub 下载 ripgrep |
 | `OPENCODE_MAX_CONTEXT_TOKENS` | `src/provider/provider.ts` | 全局覆盖所有模型的上下文窗口（同时限制 `limit.input`）；优先级低于 provider/model 的 `max_context_tokens` options |
-| `OPENCODE_MAX_TOKENS` | `src/provider/provider.ts`、`src/effect/runtime-flags.ts` | 全局覆盖所有模型的输出 token 上限；优先级低于 provider/model 的 `max_tokens` options，与 `OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX` 同时存在时取较小值 |
+| `OPENCODE_MAX_OUTPUT_TOKENS` | `src/provider/provider.ts`、`src/effect/runtime-flags.ts` | 全局覆盖所有模型的输出 token 上限；优先级低于 provider/model 的 `max_tokens` options，与 `OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX` 同时存在时取较小值。旧名 `OPENCODE_MAX_TOKENS` 继续兼容 |
 | `OPENCODE_CONFIG_CONTENT` | `src/config/config.ts` | JSON 格式的内联配置（mcp/permission 等）。nuwaxcode 路径下**不含 provider 块**——provider/model 由 nuwaxcode 从 `OPENCODE_MODEL` 注册（见下） |
 
 ### 模型下发流程（4 处自定义，易丢失，合并时必查）
