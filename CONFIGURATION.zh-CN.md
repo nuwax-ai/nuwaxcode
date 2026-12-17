@@ -282,7 +282,8 @@ nuwaxcode run "Hello GLM"
 
 除了输出限制，您还可以配置 `max_context_tokens` 来限制模型的上下文窗口大小 (Context Window)。这对于使用代理或自定义模型时非常有用，可以强制截断过长的上下文，避免超出模型限制。
 
-配置优先级：Model Options > Provider Options > Environment Variable > Default
+配置优先级：Model Options > Provider Options > Environment Variable > Default。
+`OPENCODE_MAX_CONTEXT_TOKENS` 会覆盖目录/配置里的 `limit.context`，并在模型声明了 `limit.input` 时同步把 `limit.input` 压到不超过该值。
 
 ### 示例配置
 
@@ -307,7 +308,7 @@ nuwaxcode run "Hello GLM"
 
 ## Token 限制配置 (max_tokens)
 
-对于 `openai-compatible` 和 `anthropic-compatible` 等自定义模型，您可以通过配置文件覆盖默认的 Token 输出限制。默认情况下，系统使用 4096 作为输出后的最大 token 数限制，您可以通过 `options.max_tokens` 来修改此值。
+您可以通过配置文件覆盖模型输出 Token 上限。未配置 `max_tokens` / `OPENCODE_MAX_TOKENS` 时，实际请求使用模型目录里的 `limit.output` 与 `OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX`（未设置时为 32000）的较小值。
 
 ### 示例配置
 
@@ -334,7 +335,7 @@ nuwaxcode run "Hello GLM"
 
 ### 使用环境变量配置 (推荐用于 Docker/CI)
 
-您也可以通过环境变量来设置全局或特定 Provider 的 max_tokens，优先级低于 `opencode.json` 配置。
+您也可以通过环境变量来设置全局的 max_tokens / max_context_tokens，优先级低于 `opencode.json` 中的 model/provider options，但高于模型目录默认值。两个变量都会作用于所有模型（不再只限自定义 Provider），适合在 `nuwaxcode acp` 启动时由宿主机统一注入。
 
 | 环境变量                      | 说明                                        |
 | :---------------------------- | :------------------------------------------ |
@@ -348,4 +349,11 @@ export OPENCODE_MAX_TOKENS=12000
 nuwaxcode run "hello"
 ```
 
+例如把 1M 上下文的 Qwen 模型限制为 256K：
+
+```bash
+export OPENCODE_MAX_CONTEXT_TOKENS=256000
+export OPENCODE_MAX_TOKENS=16384
+nuwaxcode acp
+```
 

@@ -4,6 +4,14 @@
 
 ## Unreleased
 
+## v1.17.15 (2026-12-17)
+
+### 🐛 修复
+
+- **token 限制环境变量生效**：`OPENCODE_MAX_CONTEXT_TOKENS` / `OPENCODE_MAX_TOKENS` 重新接入模型限制与输出上限（`limit.input` 同步收敛到上下文上限；provider/model 的 `max_context_tokens` / `max_tokens` options 优先），`nuwaxcode acp` 启动时通过环境变量即可限制上下文窗口与最大输出 token。
+
+---
+
 ## v1.17.14 (2026-12-15)
 
 ### 🐛 修复

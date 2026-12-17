@@ -1320,6 +1320,12 @@ function envApiKey(
   return undefined
 }
 
+function tokenLimit(value: unknown): number | undefined {
+  const parsed =
+    typeof value === "number" ? value : typeof value === "string" && value.trim() !== "" ? Number(value) : NaN
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined
+}
+
 export function isCustomEndpoint(
   providerID: string,
   endpoint: string | undefined,
@@ -2156,6 +2162,40 @@ export const layer = Layer.effect(
             (typeof cfgProvider?.options?.aiGatewayUrl === "string" && cfgProvider.options.aiGatewayUrl !== "")
           ) {
             gitlabExplicitAiGatewayProviders.add(id)
+          }
+        }
+
+        // Restore the fork's token-limit overrides after the provider/model merges.
+        // Precedence: model options > provider options > env > catalog/config limit.
+        const envMaxContextTokens = tokenLimit(envs["OPENCODE_MAX_CONTEXT_TOKENS"])
+        const envMaxTokens = tokenLimit(envs["OPENCODE_MAX_TOKENS"])
+        for (const [id, provider] of Object.entries(providers)) {
+          // Read provider-level overrides from cfg, not provider.options: custom
+          // compatible loaders copy the env values into provider.options, and
+          // treating those as explicit provider options would bypass the
+          // experimental global cap.
+          const cfgProvider = cfg.provider?.[id]
+          const providerMaxContextTokens = tokenLimit(cfgProvider?.options?.max_context_tokens)
+          const providerMaxTokens = tokenLimit(cfgProvider?.options?.max_tokens)
+          for (const model of Object.values(provider.models)) {
+            const modelMaxContextTokens = tokenLimit(model.options.max_context_tokens)
+            const maxContextTokens = modelMaxContextTokens ?? providerMaxContextTokens ?? envMaxContextTokens
+            if (maxContextTokens !== undefined) {
+              model.limit.context = maxContextTokens
+              if (model.limit.input !== undefined) model.limit.input = Math.min(model.limit.input, maxContextTokens)
+            }
+
+            const modelMaxTokens = tokenLimit(model.options.max_tokens)
+            const maxTokens = modelMaxTokens ?? providerMaxTokens ?? envMaxTokens
+            if (maxTokens !== undefined) {
+              model.limit.output = maxTokens
+              // Provider-level options are not part of model.options by default.
+              // Storing the resolved value there lets maxOutputTokens() honor an
+              // explicit max_tokens override even when it is above the default cap.
+              if (modelMaxTokens === undefined && providerMaxTokens !== undefined) {
+                model.options.max_tokens = maxTokens
+              }
+            }
           }
         }
 

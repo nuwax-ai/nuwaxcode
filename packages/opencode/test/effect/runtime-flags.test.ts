@@ -311,6 +311,27 @@ describe("RuntimeFlags", () => {
     )
   }
 
+  it.effect("outputTokenMax falls back to OPENCODE_MAX_TOKENS", () =>
+    Effect.gen(function* () {
+      const flags = yield* readFlags.pipe(Effect.provide(fromConfig({ OPENCODE_MAX_TOKENS: "16384" })))
+      expect(flags.outputTokenMax).toBe(16384)
+    }),
+  )
+
+  it.effect("outputTokenMax uses the lower of OPENCODE_MAX_TOKENS and the experimental cap", () =>
+    Effect.gen(function* () {
+      const flags = yield* readFlags.pipe(
+        Effect.provide(
+          fromConfig({
+            OPENCODE_MAX_TOKENS: "65536",
+            OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX: "32000",
+          }),
+        ),
+      )
+      expect(flags.outputTokenMax).toBe(32000)
+    }),
+  )
+
   it.effect("layer ignores the active ConfigProvider for omitted test overrides", () =>
     Effect.gen(function* () {
       const flags = yield* readFlags.pipe(

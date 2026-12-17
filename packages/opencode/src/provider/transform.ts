@@ -1283,6 +1283,8 @@ export function providerOptions(model: Provider.Model, options: { [x: string]: a
 }
 
 export function maxOutputTokens(model: Provider.Model, outputTokenMax = OUTPUT_TOKEN_MAX): number {
+  const configured = Number(model.options?.max_tokens)
+  if (Number.isSafeInteger(configured) && configured > 0) return configured
   return Math.min(model.limit.output, outputTokenMax) || outputTokenMax
 }
 

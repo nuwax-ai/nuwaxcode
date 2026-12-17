@@ -13,6 +13,7 @@ import { Config } from "@/config/config"
 import { Env } from "../../src/env"
 import { Plugin } from "../../src/plugin/index"
 import { Provider } from "@/provider/provider"
+import { ProviderTransform } from "@/provider/transform"
 
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { Filesystem } from "@/util/filesystem"
@@ -2703,6 +2704,87 @@ it.instance(
           env: [],
           models: { model: { name: "Model", tool_call: true } },
           options: { apiKey: "test" },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "OPENCODE_MAX_CONTEXT_TOKENS and OPENCODE_MAX_TOKENS override model limits",
+  Effect.gen(function* () {
+    yield* set("OPENCODE_MAX_CONTEXT_TOKENS", "256000")
+    yield* set("OPENCODE_MAX_TOKENS", "16384")
+
+    const providers = yield* list
+    const model = providers[ProviderV2.ID.make("limit-env")].models["model"]
+    expect(model.limit.context).toBe(256000)
+    expect(model.limit.input).toBe(256000)
+    expect(model.limit.output).toBe(16384)
+    expect(ProviderTransform.maxOutputTokens(model, 16384)).toBe(16384)
+  }),
+  {
+    config: {
+      provider: {
+        "limit-env": {
+          name: "Limit Env",
+          npm: "@ai-sdk/openai-compatible",
+          env: [],
+          models: {
+            model: {
+              name: "Model",
+              limit: { context: 1000000, input: 900000, output: 131072 },
+            },
+          },
+          options: { apiKey: "test" },
+        },
+      },
+    },
+  },
+)
+
+it.instance(
+  "provider/model max_context_tokens and max_tokens options take precedence over env",
+  Effect.gen(function* () {
+    yield* set("OPENCODE_MAX_CONTEXT_TOKENS", "999000")
+    yield* set("OPENCODE_MAX_TOKENS", "999000")
+
+    const providers = yield* list
+    const providerModel = providers[ProviderV2.ID.make("limit-options")].models["from-provider"]
+    expect(providerModel.limit.context).toBe(200000)
+    expect(providerModel.limit.input).toBe(200000)
+    expect(providerModel.limit.output).toBe(40000)
+    expect(ProviderTransform.maxOutputTokens(providerModel)).toBe(40000)
+
+    const modelModel = providers[ProviderV2.ID.make("limit-options")].models["from-model"]
+    expect(modelModel.limit.context).toBe(100000)
+    expect(modelModel.limit.input).toBe(100000)
+    expect(modelModel.limit.output).toBe(8000)
+    expect(ProviderTransform.maxOutputTokens(modelModel)).toBe(8000)
+  }),
+  {
+    config: {
+      provider: {
+        "limit-options": {
+          name: "Limit Options",
+          npm: "@ai-sdk/openai-compatible",
+          env: [],
+          options: {
+            apiKey: "test",
+            max_context_tokens: 200000,
+            max_tokens: 40000,
+          },
+          models: {
+            "from-provider": {
+              name: "From Provider",
+              limit: { context: 1000000, input: 900000, output: 131072 },
+            },
+            "from-model": {
+              name: "From Model",
+              options: { max_context_tokens: 100000, max_tokens: 8000 },
+              limit: { context: 1000000, input: 900000, output: 131072 },
+            },
+          },
         },
       },
     },
