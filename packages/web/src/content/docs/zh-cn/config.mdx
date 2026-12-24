@@ -632,7 +632,7 @@ OpenCode 启动时会自动下载新版本。您可以使用 `autoupdate` 选项
 
 ### 环境变量
 
-使用 `{env:VARIABLE_NAME}` 来替换环境变量：
+使用 `{env:VARIABLE_NAME}`、`${VARIABLE_NAME}` 或 `${VARIABLE_NAME:-default}` 来替换环境变量：
 
 ```json title="opencode.json"
 {
@@ -642,14 +642,15 @@ OpenCode 启动时会自动下载新版本。您可以使用 `autoupdate` 选项
     "anthropic": {
       "models": {},
       "options": {
-        "apiKey": "{env:ANTHROPIC_API_KEY}"
+        "apiKey": "${ANTHROPIC_API_KEY}",
+        "baseURL": "${ANTHROPIC_BASE_URL:-https://api.anthropic.com}"
       }
     }
   }
 }
 ```
 
-如果环境变量未设置，它将被替换为空字符串。
+如果环境变量未设置，`{env:VARIABLE_NAME}` 和 `${VARIABLE_NAME}` 将被替换为空字符串。`${VARIABLE_NAME:-default}` 会在变量未设置或为空时使用默认值。
 
 ---
 
@@ -675,6 +676,8 @@ OpenCode 启动时会自动下载新版本。您可以使用 `autoupdate` 选项
 
 - 相对于配置文件所在目录的路径
 - 以 `/` 或 `~` 开头的绝对路径
+
+文件路径也可以使用上述环境变量语法。
 
 这些功能适用于：
 

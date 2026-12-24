@@ -875,7 +875,7 @@ You can use variable substitution in your config files to reference environment 
 
 ### Env vars
 
-Use `{env:VARIABLE_NAME}` to substitute environment variables:
+Use `{env:VARIABLE_NAME}`, `${VARIABLE_NAME}`, or `${VARIABLE_NAME:-default}` to substitute environment variables:
 
 ```json title="opencode.json"
 {
@@ -885,14 +885,15 @@ Use `{env:VARIABLE_NAME}` to substitute environment variables:
     "anthropic": {
       "models": {},
       "options": {
-        "apiKey": "{env:ANTHROPIC_API_KEY}"
+        "apiKey": "${ANTHROPIC_API_KEY}",
+        "baseURL": "${ANTHROPIC_BASE_URL:-https://api.anthropic.com}"
       }
     }
   }
 }
 ```
 
-If the environment variable is not set, it will be replaced with an empty string.
+If the environment variable is not set, `{env:VARIABLE_NAME}` and `${VARIABLE_NAME}` are replaced with an empty string. `${VARIABLE_NAME:-default}` uses the default when the variable is unset or empty.
 
 ---
 
@@ -918,6 +919,8 @@ File paths can be:
 
 - Relative to the config file directory
 - Or absolute paths starting with `/` or `~`
+
+File paths can also use the environment variable syntax above.
 
 These are useful for:
 

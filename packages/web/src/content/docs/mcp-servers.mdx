@@ -90,6 +90,8 @@ Add local MCP servers using `type` to `"local"` within the MCP object.
 
 The command is how the local MCP server is started. You can also pass in a list of environment variables as well.
 
+Environment variable references support `{env:NAME}`, `${NAME}`, and `${NAME:-default}`. Missing variables become empty strings; `${NAME:-default}` uses the default when the variable is unset or empty.
+
 For example, here's how you can add the test [`@modelcontextprotocol/server-everything`](https://www.npmjs.com/package/@modelcontextprotocol/server-everything) MCP server.
 
 ```jsonc title="opencode.jsonc"

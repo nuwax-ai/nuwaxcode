@@ -358,8 +358,9 @@ Special object-shaped (not callbacks): `tool: { my_tool: { ... } }`,
 
 `command` is an array of strings. `type` is required. Use `enabled: false` to
 disable a server inherited from a parent config. String values such as header
-tokens support `{env:VAR}` interpolation (and `{file:path}`); the shell-style
-`${VAR}` is not substituted.
+tokens support `{env:VAR}`, `${VAR}`, and `${VAR:-default}` interpolation (and
+`{file:path}`). Missing variables become empty strings; `${VAR:-default}` uses
+the default when the variable is unset or empty.
 
 ## Permissions
 

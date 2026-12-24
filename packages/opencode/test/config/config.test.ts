@@ -517,6 +517,76 @@ it.instance("handles environment variable substitution", () =>
   ),
 )
 
+it.instance("escapes environment values loaded from config", () =>
+  withProcessEnv(
+    "TEST_VAR",
+    'a"b\\c\nd',
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      yield* writeConfigEffect(test.directory, {
+        $schema: "https://opencode.ai/config.json",
+        username: "${TEST_VAR}",
+      })
+      const config = yield* Config.use.get()
+      expect(config.username).toBe('a"b\\c\nd')
+    }),
+  ),
+)
+
+it.instance("substitutes all supported environment variable styles in MCP headers", () =>
+  withProcessEnvs(
+    {
+      MCP_TEST_AGENT_ID: "agent-id",
+      MCP_TEST_EMPTY: "",
+      MCP_TEST_MISSING: undefined,
+    },
+    Effect.gen(function* () {
+      const test = yield* TestInstance
+      yield* writeConfigEffect(test.directory, {
+        $schema: "https://opencode.ai/config.json",
+        mcp: {
+          context7: {
+            type: "remote",
+            url: "https://mcp.context7.com/mcp",
+            headers: {
+              "X-Legacy": "{env:MCP_TEST_AGENT_ID}",
+              "X-Shell": "${MCP_TEST_AGENT_ID}",
+              "X-Empty-Default": "${MCP_TEST_EMPTY:-fallback}",
+              "X-Missing-Default": "${MCP_TEST_MISSING:-fallback}",
+            },
+          },
+          local: {
+            type: "local",
+            command: ["npx", "--agent={env:MCP_TEST_AGENT_ID}", "--region=${MCP_TEST_MISSING:-us}"],
+            environment: {
+              AGENT_ID: "${MCP_TEST_AGENT_ID}",
+              REGION: "${MCP_TEST_EMPTY:-eu}",
+            },
+          },
+        },
+      })
+      const config = yield* Config.use.get()
+      expect(config.mcp?.context7).toMatchObject({
+        type: "remote",
+        headers: {
+          "X-Legacy": "agent-id",
+          "X-Shell": "agent-id",
+          "X-Empty-Default": "fallback",
+          "X-Missing-Default": "fallback",
+        },
+      })
+      expect(config.mcp?.local).toMatchObject({
+        type: "local",
+        command: ["npx", "--agent=agent-id", "--region=us"],
+        environment: {
+          AGENT_ID: "agent-id",
+          REGION: "eu",
+        },
+      })
+    }),
+  ),
+)
+
 it.instance("preserves env variables when adding $schema to config", () =>
   withProcessEnv(
     "PRESERVE_VAR",
